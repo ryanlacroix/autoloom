@@ -1,0 +1,6 @@
+__pycache__/
+config/
+key.txt
+ollama_config.json
+anthropic_config.json
+.loom-temp/

@@ -4,7 +4,8 @@ A minimal coding harness for Ollama Cloud models — or any Anthropic-compatible
 `/v1/messages` endpoint via `--api-config` — written with only the Python
 standard library. It is loom's locked-down harness by default, plus one
 autoloom deviation: `--agentic`, which turns the approval flow over to the
-harness so the model can work unattended.
+harness and resumes cut-off replies automatically so the model can work
+unattended.
 
 The model gets six file tools (list_directory, read_file, search, write_file,
 edit_file, append_file), all confined to one workspace directory — and nothing
@@ -20,7 +21,7 @@ thinking toggles.
     python loom.py <project-dir>            # interactive session (needs config/ollama_config.json)
     python loom.py <dir> --talk            # read-only: nothing can be changed
     python loom.py <dir> --yes             # auto-approve writes (no diff review)
-    python loom.py <dir> --agentic         # agentic mode: auto-approved writes, work unattended
+    python loom.py <dir> --agentic         # agentic mode: auto-approved writes, unattended; replies self-resume
     python -m unittest discover -v         # run the test suite
 
 Every secret and the harness's own configuration live in `config/`, a directory

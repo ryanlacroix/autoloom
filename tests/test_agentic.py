@@ -1,11 +1,14 @@
-"""Tests for agentic mode (--agentic): the prompt variant and the auto-approval.
+"""Tests for agentic mode (--agentic): the prompt variant, the auto-approval, and
+the auto-continue after a cut-off reply.
 
 Without --agentic nothing changes: Agent's default system prompt is the shared
-SYSTEM_PROMPT, and loom.py wires make_approver's interactive path. These tests
-pin that the agentic prompt differs from the shared one by exactly the approval
-rule, that request_body()/compact_body() send the agent's own prompt, and that
-the auto-approving approver approves every write without ever asking (even an
-exec-risk write, whose caution note still prints).
+SYSTEM_PROMPT, loom.py wires make_approver's interactive path, and a cut-off
+reply ends the turn. These tests pin that the agentic prompt differs from the
+shared one by exactly the approval rule, that request_body()/compact_body()
+send the agent's own prompt, that the auto-approving approver approves every
+write without ever asking (even an exec-risk write, whose caution note still
+prints), and that a reply the output limit cut off is resumed with the exact
+/continue text, bounded by MAX_AUTO_CONTINUES.
 """
 
 import io
@@ -22,12 +25,14 @@ from loom import make_approver
 from core.agent import Agent
 from core.prompts import (
     AGENTIC_APPROVAL_RULE,
+    CONTINUE_MESSAGE,
     SYSTEM_PROMPT,
     USER_APPROVAL_RULE,
     agentic_system_prompt,
 )
 
-from tests.util import make_workspace
+from tests.test_agent import FakeClient
+from tests.util import WorkspaceTest, make_workspace
 
 
 class AgenticPromptTest(unittest.TestCase):
@@ -106,6 +111,94 @@ class AgenticApprovalTest(unittest.TestCase):
         self.assertFalse(never.called)
         self.assertIn("[auto-approved]", out.getvalue())
         self.assertIn("may be executed", out.getvalue())
+
+
+class AutoContinueTest(WorkspaceTest):
+    """The agentic auto-continue: a cut-off reply resumes inside the same turn.
+
+    The canned shape mirrors the API: a response cut off by the output limit
+    carries stop_reason "max_tokens" (and the harness drops its incomplete
+    tool calls from the history before continuing).
+    """
+
+    def make_agent(self, responses: list, **kwargs) -> Agent:
+        return Agent(FakeClient(responses), self.ws, model="test-model", **kwargs)
+
+    def test_a_cut_off_reply_resumes_automatically(self) -> None:
+        agent = self.make_agent(
+            [
+                {"content": [{"type": "text", "text": "half an answer"}], "stop_reason": "max_tokens"},
+                {"content": [{"type": "text", "text": "the rest of it"}], "stop_reason": "end_turn"},
+            ],
+            agentic=True,
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("do the thing")
+        self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(agent.messages[1]["content"], [{"type": "text", "text": "half an answer"}])
+        # The continued message is exactly what typing /continue would send.
+        self.assertEqual(agent.messages[2]["content"], CONTINUE_MESSAGE)
+        self.assertEqual(agent.messages[3]["content"][0]["text"], "the rest of it")
+        self.assertIn("[continuing automatically (1/10)]", out.getvalue())
+
+    def test_a_cut_off_tool_call_is_dropped_and_still_resumes(self) -> None:
+        agent = self.make_agent(
+            [
+                {
+                    "content": [
+                        {"type": "thinking", "thinking": "starting"},
+                        {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a.txt"}},
+                    ],
+                    "stop_reason": "max_tokens",
+                },
+                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"},
+            ],
+            agentic=True,
+        )
+        agent.send("go")
+        # The incomplete call was dropped from the history; the rest was kept
+        # and the continue still fired.
+        self.assertEqual(agent.messages[1]["content"], [{"type": "thinking", "thinking": "starting"}])
+        self.assertEqual(agent.messages[2]["content"], CONTINUE_MESSAGE)
+        self.assertEqual(agent.messages[3]["content"][0]["text"], "done")
+
+    def test_without_agentic_a_cut_off_reply_waits_for_the_user(self) -> None:
+        client = FakeClient(
+            [
+                {"content": [{"type": "text", "text": "half"}], "stop_reason": "max_tokens"},
+                {"content": [{"type": "text", "text": "the rest"}], "stop_reason": "end_turn"},
+            ]
+        )
+        agent = Agent(client, self.ws, model="test-model")
+        agent.send("do the thing")
+        # The turn ended at the cut-off: no continue message was appended and
+        # the second response was never called for.
+        self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant"])
+        self.assertEqual(len(client.bodies), 1)
+
+    def test_the_auto_continue_cap_stops_the_loop(self) -> None:
+        cut = {"content": [{"type": "text", "text": "more"}], "stop_reason": "max_tokens"}
+        client = FakeClient(
+            [
+                dict(cut),
+                dict(cut),
+                dict(cut),
+                {"content": [{"type": "text", "text": "x"}], "stop_reason": "end_turn"},
+            ]
+        )
+        agent = Agent(client, self.ws, model="test-model", agentic=True)
+        with redirect_stdout(io.StringIO()) as out, mock.patch("core.agent.MAX_AUTO_CONTINUES", 2):
+            agent.send("go")
+        # Two automatic continues, then the third cut-off ends the turn; the
+        # fourth canned response is left unconsumed.
+        self.assertEqual(len(client.bodies), 3)
+        self.assertEqual(
+            [m["role"] for m in agent.messages],
+            ["user", "assistant", "user", "assistant", "user", "assistant"],
+        )
+        self.assertEqual(agent.messages[2]["content"], CONTINUE_MESSAGE)
+        self.assertEqual(agent.messages[4]["content"], CONTINUE_MESSAGE)
+        self.assertIn("stopped after 2 automatic continues", out.getvalue())
 
 
 if __name__ == "__main__":

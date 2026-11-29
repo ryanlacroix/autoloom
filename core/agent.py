@@ -8,6 +8,7 @@ from core.prompts import (
     COMPACT_FOCUS,
     COMPACT_NOTE,
     COMPACT_SUMMARY_NOTE,
+    CONTINUE_MESSAGE,
     PLAN_APPROVED_NOTE,
     PLAN_FEEDBACK_NOTE,
     PLAN_NOTE,
@@ -19,6 +20,11 @@ from core.tools import TOOLS, run_tool
 from core.workspace import ToolError, Workspace
 
 MAX_TOKENS = 16000
+
+# Agentic mode's bound on how many times one turn may auto-continue past the
+# output limit (run_turn): each continue can spend MAX_TOKENS of output again,
+# so this caps a runaway turn while leaving room for a long, legitimate sweep.
+MAX_AUTO_CONTINUES = 10
 
 # Tools that change files. Refused by name in read-only messages (/talk, /plan)
 # so the tool list itself can stay identical in every request.
@@ -51,6 +57,7 @@ class Agent:
         show_thinking: bool = True,
         redactor: Redactor | None = None,
         system_prompt: str = SYSTEM_PROMPT,
+        agentic: bool = False,
     ):
         self.client = client
         self.workspace = workspace
@@ -78,6 +85,11 @@ class Agent:
         # history with something that has not been measured yet.
         self.context_input = 0
         self.read_only = False
+        # --agentic: run unattended. Besides the auto-approving approver loom.py
+        # injects, this turns on run_turn's automatic /continue: a reply cut off
+        # by the output limit is resumed with the same fixed nudge, bounded by
+        # MAX_AUTO_CONTINUES, instead of waiting for the user to type /continue.
+        self.agentic = agentic
 
     def set_model(self, model: str) -> None:
         """Switch the model used for later messages (/model, like --model at startup).
@@ -228,6 +240,9 @@ class Agent:
         }
 
     def run_turn(self, user_text: str, turn_usage: Usage) -> None:
+        # Agentic mode's auto-continues this turn has already spent (see the
+        # max_tokens branch); a fresh count per user turn.
+        auto_continues = 0
         self.messages.append({"role": "user", "content": user_text})
         while True:
             # A fresh printer per API call: the rule only divides a tool-free
@@ -254,6 +269,22 @@ class Agent:
                     self.messages[-1] = {"role": "assistant", "content": kept}
                 else:
                     self.messages.pop()
+                if self.agentic and auto_continues < MAX_AUTO_CONTINUES:
+                    # Agentic mode runs unattended, so the harness types the /continue
+                    # nudge itself instead of waiting: the same fixed text as the
+                    # command (CONTINUE_MESSAGE), appended inside this turn, so the
+                    # turn's usage keeps accumulating in one footer and the caller's
+                    # rollback on interrupt or API error still covers everything.
+                    auto_continues += 1
+                    print(style.dim(f"  [continuing automatically ({auto_continues}/{MAX_AUTO_CONTINUES})]"))
+                    self.messages.append({"role": "user", "content": CONTINUE_MESSAGE})
+                    continue
+                if self.agentic:
+                    print(
+                        style.dim(
+                            f"  [stopped after {MAX_AUTO_CONTINUES} automatic continues; type /continue to resume]"
+                        )
+                    )
                 return
             if stop_reason != "tool_use":
                 return

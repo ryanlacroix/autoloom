@@ -480,7 +480,9 @@ def main() -> None:
         "--agentic",
         action="store_true",
         help="agentic mode: every file write is approved automatically, without the diff "
-        "review --yes also skips; the model works unattended and reports what it changed",
+        "review --yes also skips, and replies cut off by the output limit continue "
+        "automatically (up to 10 times); the model works unattended and reports what "
+        "it changed",
     )
     parser.add_argument(
         "--talk",
@@ -650,6 +652,8 @@ def main() -> None:
         # of pausing to ask permission. The default is the shared prompt, so a
         # run without the flag sends exactly what loom sent.
         system_prompt=agentic_system_prompt() if args.agentic else SYSTEM_PROMPT,
+        # ...and turns on run_turn's automatic /continue for cut-off replies.
+        agentic=args.agentic,
     )
 
     splash.print_splash()

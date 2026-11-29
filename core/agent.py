@@ -50,10 +50,17 @@ class Agent:
         model: str,
         show_thinking: bool = True,
         redactor: Redactor | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
     ):
         self.client = client
         self.workspace = workspace
         self.model = model
+        # The system prompt request_body() and compact_body() send: the shared
+        # SYSTEM_PROMPT by default (a run without --agentic is unchanged), or the
+        # agentic variant when --agentic is set, whose only difference is the
+        # approval rule — writes are approved automatically, so the model is told
+        # to carry the task through instead of pausing to ask permission.
+        self.system_prompt = system_prompt
         # Replaces each developer-configured string with the redact.json marker
         # ("<redacted>" by default) in every text that enters the conversation
         # below (core/redact.py); None, or an empty Redactor, sends text
@@ -198,13 +205,13 @@ class Agent:
         """The body of the one-off compact call: like request_body(), minus the
         tools — the reply must be summary prose, and a call that cannot name a
         tool cannot run one. The model, the output limit and the system prompt
-        are unchanged; the messages are a copy of the history plus the summary
-        request as the last user message, so a failed compact never leaves the
-        note stranded in the live history."""
+        (this agent's, agentic or not) are unchanged; the messages are a copy of
+        the history plus the summary request as the last user message, so a
+        failed compact never leaves the note stranded in the live history."""
         return {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
-            "system": SYSTEM_PROMPT,
+            "system": self.system_prompt,
             "messages": self.messages + [{"role": "user", "content": note}],
         }
 
@@ -215,7 +222,7 @@ class Agent:
         return {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
-            "system": SYSTEM_PROMPT,
+            "system": self.system_prompt,
             "tools": TOOLS,
             "messages": self.messages,
         }

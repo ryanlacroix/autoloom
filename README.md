@@ -1,13 +1,16 @@
-# loom
+# autoloom
 
-A minimal, locked-down agentic coding harness for Ollama Cloud models — or any
-Anthropic-compatible `/v1/messages` endpoint via `--api-config` — written with only
-the Python standard library.
+A minimal coding harness for Ollama Cloud models — or any Anthropic-compatible
+`/v1/messages` endpoint via `--api-config` — written with only the Python
+standard library. It is loom's locked-down harness by default, plus one
+autoloom deviation: `--agentic`, which turns the approval flow over to the
+harness so the model can work unattended.
 
 The model gets six file tools (list_directory, read_file, search, write_file,
 edit_file, append_file), all confined to one workspace directory — and nothing
 else: no shell, no execution, no network. Every write shows the user a diff and
-asks first. Slash commands add a read-only side question (`/talk`), a
+asks first — except in agentic mode (`--agentic`), where the harness approves
+every write itself. Slash commands add a read-only side question (`/talk`), a
 plan-then-approve flow (`/plan` → `/ok`), model switching (`/model`),
 conversation compaction (`/compact`), pasting via your editor (`/paste`), and
 thinking toggles.
@@ -17,6 +20,7 @@ thinking toggles.
     python loom.py <project-dir>            # interactive session (needs config/ollama_config.json)
     python loom.py <dir> --talk            # read-only: nothing can be changed
     python loom.py <dir> --yes             # auto-approve writes (no diff review)
+    python loom.py <dir> --agentic         # agentic mode: auto-approved writes, work unattended
     python -m unittest discover -v         # run the test suite
 
 Every secret and the harness's own configuration live in `config/`, a directory
@@ -121,7 +125,10 @@ loom.py is the only module that ties them together.
 - Every write needs the injected approver's yes; the harness's approver shows
   a diff and flags writes to build/test entry files — and, when this repo
   itself sits at or under the workspace, to the harness's own source files,
-  which run on the next launch.
+  which run on the next launch. In agentic mode (`--agentic`) the ask is
+  answered by the harness: every write is approved (the auto-approver prints
+  the message and the exec-risk note instead of the question), while the
+  tripwire notes and everything else here are unchanged.
 - Console output is sanitized (`style.sanitize`): control characters a
   terminal would act on are stripped from every model- or file-controlled
   string, and escape sequences are shown as their visible symbol (␛). Text
@@ -145,5 +152,7 @@ truncation-and-match, line-number agreement, the read caps, encoding
 round-trips), the tool dispatch allowlist, the redaction filter, the Ollama
 and Anthropic message translations (the Anthropic one with a fake SSE stream),
 the agent turn loop (with a fake client, including calls the API did not
-type-check), and the session state machine. Run them before and after any
+type-check), the session state machine, and agentic mode's prompt variant
+(differing from the shared prompt in exactly the approval rule). Run them
+before and after any
 change under `core/` — they are the acceptance criteria for refactors. 

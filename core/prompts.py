@@ -6,7 +6,9 @@ plan request, plan update, plan approved); the continue nudge is the fixed
 text the /continue command sends; and the compact texts ask for the summary
 of the conversation (/compact) and frame it once it replaces the history.
 Keeping the wording here, rather than scattered through the loop, puts prompt
-work in one editable place and keeps it out of the code.
+work in one editable place and keeps it out of the code. Agentic mode (--agentic)
+sends the same prompt with one rule swapped: writes are approved automatically
+(see agentic_system_prompt below).
 """
 
 # One prompt, sectioned in Markdown, the format Ollama Cloud's models follow
@@ -14,7 +16,19 @@ work in one editable place and keeps it out of the code.
 # the request as the tool definitions, so this says when to reach for each
 # tool rather than repeating their parameters), then the sandbox rules, the
 # working method, and the reply style.
-SYSTEM_PROMPT = """You are a coding assistant working inside a single project directory. Your tools are the \
+
+# The one rule agentic mode changes: who approves writes. Both spellings are
+# whole bullets of the rules section, and the prompt constants below splice
+# exactly one of them in, so the two modes differ by that line alone.
+USER_APPROVAL_RULE = (
+    "- The user must approve every write; if a write is declined, ask what they would like instead."
+)
+AGENTIC_APPROVAL_RULE = (
+    "- Writes are approved automatically: never pause to ask permission to write, carry the whole "
+    "task through, and report at the end which files changed."
+)
+
+_SYSTEM_PROMPT_HEAD = """You are a coding assistant working inside a single project directory. Your tools are the \
 only way you can see or change anything there: you cannot run commands, execute code, run \
 tests, install packages, or access the network. When a task would normally require running \
 something (tests, builds, scripts), make the file changes and tell the user what to run \
@@ -53,8 +67,9 @@ its original encoding and line endings, so if read_file says a file is not UTF-8
 characters that encoding can represent.
 - Binary files (for example .xlsx or .dll) cannot be read or written, and one write is \
 limited to 1 MB of content.
-- The user must approve every write; if a write is declined, ask what they would like instead.
+"""
 
+_SYSTEM_PROMPT_TAIL = """
 ## Working method
 
 - Explore before acting: list, search, and read rather than guessing at paths or file contents.
@@ -74,6 +89,18 @@ choice and say what you assumed.
 
 Replies are rendered as Markdown. Keep them concise: what you did, which files changed, and \
 what the user should run themselves (tests, builds, commands)."""
+
+SYSTEM_PROMPT = _SYSTEM_PROMPT_HEAD + USER_APPROVAL_RULE + "\n" + _SYSTEM_PROMPT_TAIL
+
+
+def agentic_system_prompt() -> str:
+    """The prompt agentic mode sends: SYSTEM_PROMPT with only the approval rule
+    swapped for AGENTIC_APPROVAL_RULE, so the prompt describes the run as it is —
+    writes are auto-approved and there is no pause to ask. loom.py passes this to
+    Agent only when --agentic is set; every other request sends SYSTEM_PROMPT
+    unchanged."""
+    return _SYSTEM_PROMPT_HEAD + AGENTIC_APPROVAL_RULE + "\n" + _SYSTEM_PROMPT_TAIL
+
 
 # Prepended to a /talk message. The tool list stays the same in every request,
 # so the write tools are also refused at dispatch.

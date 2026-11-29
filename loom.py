@@ -23,6 +23,12 @@ directory is off limits too — its config and hooks are a command-execution vec
 and search never follows symlinks or reads blocked or protected files, so the walk
 cannot reach anything outside the workspace either.
 
+Approval: by default every write is confirmed by a diff prompt. --yes auto-approves
+writes, and --agentic implies that and is agentic mode as a whole — the model works
+unattended, and its system prompt swaps the approval rule so it carries the task
+through instead of pausing. Without either flag, the interactive flow is exactly
+loom's.
+
 Auth: the harness reads every secret, and its own configuration, from config/ —
 a directory inside this repo that is in .gitignore and invisible to the model
 (the Workspace is given config/ as a protected directory: nothing in it can be
@@ -50,7 +56,7 @@ from pathlib import Path
 
 from ui import splash, style
 from core.agent import Agent
-from core.prompts import CONTINUE_MESSAGE
+from core.prompts import CONTINUE_MESSAGE, SYSTEM_PROMPT, agentic_system_prompt
 from core.session import PASTE_FILE, TEMP_DIR, Session, Submit
 from api.anthropic_client import AnthropicClient, load_endpoint_config
 from api.http_client import APIConnectionError, APIError
@@ -190,8 +196,9 @@ def make_approver(auto_approve: bool):
     """Build the write approver the harness passes to the Workspace.
 
     The approver is the one human control over the model's writes: it shows the
-    coloured diff of just the areas that changed and asks, or with --yes prints
-    an auto-approved note instead of asking. diff_lines is the pre-rendered
+    coloured diff of just the areas that changed and asks, or with --yes (or
+    --agentic, which implies it) prints an auto-approved note instead of asking.
+    diff_lines is the pre-rendered
     output of diff.render_diff; an empty list means nothing changes at line
     level (e.g. a new empty file). risk_note, when set, flags a write to a file
     that may be executed later (a build or test entry file): the diff it sits
@@ -470,6 +477,12 @@ def main() -> None:
         "writes to files you may later execute",
     )
     parser.add_argument(
+        "--agentic",
+        action="store_true",
+        help="agentic mode: every file write is approved automatically, without the diff "
+        "review --yes also skips; the model works unattended and reports what it changed",
+    )
+    parser.add_argument(
         "--talk",
         action="store_true",
         help="read-only session: every message behaves like /talk, so no files can be changed",
@@ -519,6 +532,12 @@ def main() -> None:
         f"(default: {REDACT_FILE} in config/, next to loom.py)",
     )
     args = parser.parse_args()
+    if args.agentic and args.talk:
+        # A pair that contradicts itself is refused rather than resolved by
+        # precedence: --talk stops every write, so the auto-approval would never
+        # fire, while --agentic exists to run unattended. Neither reading of the
+        # pair is what it says, so the run stops here.
+        parser.error("--agentic is autonomous, --talk is read-only; drop one of them")
 
     # The provider: Ollama by default, or the Anthropic-compatible /v1/messages
     # endpoint only when --api-config names a file — anthropic_config.json's
@@ -581,7 +600,10 @@ def main() -> None:
 
     workspace = Workspace(
         root,
-        approver=make_approver(args.yes),
+        # --yes or --agentic: every write approved without asking (--agentic is
+        # agentic mode, so the auto-approval is implied). Without either flag the
+        # interactive diff prompt is asked, exactly as before.
+        approver=make_approver(args.yes or args.agentic),
         fallback_encoding=args.fallback_encoding,
         # search and read_file redact configured strings BEFORE their length cuts
         # (search's 200-char match cap, read_file's page cap), so a secret
@@ -623,6 +645,11 @@ def main() -> None:
         model=args.model,
         show_thinking=not args.hide_thinking,
         redactor=redactor,
+        # --agentic swaps the approval rule in the system prompt: writes are
+        # auto-approved, so the model is told to carry the task through instead
+        # of pausing to ask permission. The default is the shared prompt, so a
+        # run without the flag sends exactly what loom sent.
+        system_prompt=agentic_system_prompt() if args.agentic else SYSTEM_PROMPT,
     )
 
     splash.print_splash()
@@ -644,6 +671,8 @@ def main() -> None:
         print(f"{style.bold('Redaction:')} none {style.dim(f'({args.redact_file}: {state})')}")
     print()
     print(style.dim("The model can read and write files here only. No commands can be run, and .git is protected."))
+    if args.agentic:
+        print(style.warning("Agentic mode: every write is auto-approved, without a diff review."))
     if args.talk:
         print(style.warning("Read-only mode: every message behaves like /talk; no files can be changed."))
     else:

@@ -1,5 +1,10 @@
 """Sandboxed file access: every path is confined to one project directory.
 
+The file tools are the base capability; shell commands are the one deliberate
+extension, and only when the harness passes a runner: run_command delegates to
+an injected CommandRunner (core/commands.py) — the model's test-and-iterate
+channel — still confirmed by the same approver every write goes through.
+
 Also handles text encodings (UTF-8, or a fallback such as cp1252) and line
 endings, so files are written back in the format they were read in. Every
 write (overwrite, edit, append) is confirmed by an injected approver — in the
@@ -17,10 +22,17 @@ import os
 import re
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from core.redact import Redactor
 from ui import style
 from ui.diff import render_diff
+
+# The command runner is optional and arrives fully built (core/commands.py):
+# only its type is named here, because commands.py imports ToolError and the
+# Approver alias from this module, so a runtime import would be circular.
+if TYPE_CHECKING:
+    from core.commands import CommandRunner
 
 MAX_READ_BYTES = 1_000_000
 MAX_WRITE_BYTES = 1_000_000
@@ -50,12 +62,15 @@ EXEC_RISK_NAMES = (
 )
 EXEC_RISK_PARTS = ("__pycache__", "venv", ".venv", "node_modules")
 
-# The one thing a write needs from outside the sandbox: the approver is asked
-# before the write happens, given the message, the pre-rendered diff lines,
-# and the exec-risk note (or None), and returns True to allow it. The Workspace
-# never reads input itself; loom.py injects the interactive prompt (or --yes's
-# printed note), and the tests inject whatever behavior they need.
-Approver = Callable[[str, list[str], str | None], bool]
+# The one thing a write — and a command run — needs from outside the sandbox:
+# the approver is asked before it happens, given the message, the pre-rendered
+# diff lines (empty for a command, whose prompt shows the command text itself),
+# the exec-risk note (or None), and the question line the prompt asks with
+# (None for the write question, "Run this command?" for a command), and
+# returns True to allow it. The Workspace never reads input itself; loom.py
+# injects the interactive prompt (or --yes's printed note), and the tests
+# inject whatever behavior they need.
+Approver = Callable[[str, list[str], str | None, str | None], bool]
 
 # Absolute-path tokens in error text that scrub_paths() rewrites relative to
 # the workspace root: a Windows drive letter with its separator, or a leading
@@ -152,6 +167,7 @@ class Workspace:
         exec_risk_names: tuple[str, ...] = EXEC_RISK_NAMES,
         exec_risk_parts: tuple[str, ...] = EXEC_RISK_PARTS,
         redactor: Redactor | None = None,
+        commands: "CommandRunner | None" = None,
     ):
         self.root = root.resolve()
         # Asked before every write; True allows it (see the Approver note above).
@@ -186,6 +202,10 @@ class Workspace:
         # Encoding and line ending of each file the model has read or written,
         # so writes can be saved back in the same format.
         self.formats: dict[Path, tuple[str, str]] = {}
+        # The shell-command runner (core/commands.py), present only when
+        # command execution is enabled: run_command refuses without one, so
+        # absence is the gate, and the runner owns the execution itself.
+        self.commands = commands
 
     def _denial(self, resolved: Path) -> str | None:
         """Why a resolved path may not be touched, or None when it may be.
@@ -582,6 +602,25 @@ class Workspace:
             )
         lines = matches if matches else ["(no matches)"]
         return "\n".join(lines + notes)
+
+    def run_command(self, command: str, timeout_seconds: int = 0) -> str:
+        """Run one shell command through the injected runner, when there is one.
+
+        The one tool here that is not confined by this class's path checks:
+        delegation is unconditional once a runner was passed in (loom.py only
+        does that when command execution is enabled), so the gate is
+        self.commands being None — a call without one is refused with the note
+        naming the flags that would have enabled it. The approver still
+        belongs to this Workspace and is handed to the runner per run, so
+        command approval and write approval stay the same one control however
+        their prompts differ.
+        """
+        if self.commands is None:
+            raise ToolError(
+                "command execution is not enabled in this session: start the harness with "
+                "--allow-commands (or --agentic, which implies it)"
+            )
+        return self.commands.run(command, timeout_seconds, self.approver)
 
     def write_file(self, path: str, content: str) -> str:
         """Create a file, or overwrite one with the complete new contents.

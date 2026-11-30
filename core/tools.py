@@ -1,5 +1,6 @@
 """The tools the model may call. Anything not listed here is refused."""
 
+from core.commands import DEFAULT_TIMEOUT_SECONDS, MAX_COMMAND_CHARS, MAX_TIMEOUT_SECONDS
 from core.workspace import ToolError, Workspace
 
 TOOLS = [
@@ -148,6 +149,55 @@ TOOLS = [
 ]
 
 
+COMMAND_TOOL = {
+    "name": "run_command",
+    "description": (
+        "Run one shell command with its working directory set to the project root, and get its combined "
+        "stdout+stderr, the exit status and the duration. Each call is stateless: a fresh shell starts for "
+        "every call with this same working directory and nothing carries over between calls, so compose "
+        "longer work with && or ; and keep useful output in project files with redirection. Use it to test "
+        "your work and iterate: run the project's tests or build, read what failed, fix it, run again. "
+        "stdin is closed, so a command cannot be interactive, and anything still running after "
+        f"timeout_seconds (omit for {DEFAULT_TIMEOUT_SECONDS}s; at most {MAX_TIMEOUT_SECONDS}s) is killed "
+        "and its partial output is returned. The user approves each run (auto-approved in agentic mode), "
+        "and commands naming .git or the harness's config/ directory are refused by a best-effort "
+        "pre-filter: this is not a sandbox — the machine this runs on is. A very long command over "
+        f"{MAX_COMMAND_CHARS:,} characters is refused: put longer scripts in a file with write_file "
+        "and run that file."
+    ),
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": "The shell command line to run, as it would be typed in a terminal "
+                "in the project root.",
+            },
+            "timeout_seconds": {
+                "type": "integer",
+                "description": f"Wall-clock limit in seconds for this command; omit for "
+                f"{DEFAULT_TIMEOUT_SECONDS}s, at most {MAX_TIMEOUT_SECONDS}s.",
+            },
+        },
+        "required": ["command"],
+        "additionalProperties": False,
+    },
+}
+
+
+def all_tools(commands: bool) -> list:
+    """The tool definitions for one session: the six base tools, plus run_command
+    only when command execution is enabled (loom.py: --allow-commands, or --agentic,
+    which implies it). A disabled tool is left out of the request entirely, so the
+    model is never offered an execution channel it cannot use; the dispatch
+    allowlist below still refuses any call whose name it does not know."""
+    base = list(TOOLS)
+    if commands:
+        base.append(COMMAND_TOOL)
+    return base
+
+
 def run_tool(workspace: Workspace, name: str, tool_input: dict) -> str | list:
     # Explicit allowlist: anything not named here is refused.
     if name == "list_directory":
@@ -173,4 +223,6 @@ def run_tool(workspace: Workspace, name: str, tool_input: dict) -> str | list:
         return workspace.edit_file(tool_input.get("path"), tool_input.get("old_text"), tool_input.get("new_text"))
     if name == "append_file":
         return workspace.append_file(tool_input.get("path"), tool_input.get("content"))
+    if name == "run_command":
+        return workspace.run_command(tool_input.get("command"), tool_input.get("timeout_seconds", 0))
     raise ToolError(f"unknown tool: {name}")

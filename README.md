@@ -2,16 +2,26 @@
 
 A minimal coding harness for Ollama Cloud models — or any Anthropic-compatible
 `/v1/messages` endpoint via `--api-config` — written with only the Python
-standard library. It is loom's locked-down harness by default, plus one
-autoloom deviation: `--agentic`, which turns the approval flow over to the
+standard library. It is loom's locked-down harness by default, plus two
+autoloom deviations: `--agentic`, which turns the approval flow over to the
 harness and resumes cut-off replies automatically so the model can work
-unattended.
+unattended, and `--allow-commands`, which lets the model run shell commands in
+its workspace — implied by `--agentic`, since an unattended run needs to test
+its own work and iterate. In agentic mode the model is told, and the runner
+enforces, that git work happens on its own branches and never on main: commits
+made on main and pushes to main are refused.
 
 The model gets six file tools (list_directory, read_file, search, write_file,
-edit_file, append_file), all confined to one workspace directory — and nothing
-else: no shell, no execution, no network. Every write shows the user a diff and
-asks first — except in agentic mode (`--agentic`), where the harness approves
-every write itself. Slash commands add a read-only side question (`/talk`), a
+edit_file, append_file), all confined to one workspace directory, and —
+only when `--allow-commands` or `--agentic` is passed — one execution tool
+(`run_command`), which runs shell commands inside that same directory so the
+model can run the project's own tests or build and iterate on what fails.
+Everything else stays shut: no tool reaches outside the workspace, and no other
+execution channel exists (subprocesses start only in `core/commands.py`, plus
+the /paste editor launcher). Every write shows the user a diff first, and every
+command run is confirmed the same way with the command text itself — except in
+agentic mode (`--agentic`), where the harness approves both itself. Slash
+commands add a read-only side question (`/talk`), a
 plan-then-approve flow (`/plan` → `/ok`), model switching (`/model`),
 conversation compaction (`/compact`), pasting via your editor (`/paste`), and
 thinking toggles.
@@ -21,7 +31,8 @@ thinking toggles.
     python loom.py <project-dir>            # interactive session (needs config/ollama_config.json)
     python loom.py <dir> --talk            # read-only: nothing can be changed
     python loom.py <dir> --yes             # auto-approve writes (no diff review)
-    python loom.py <dir> --agentic         # agentic mode: auto-approved writes, unattended; replies self-resume
+    python loom.py <dir> --allow-commands  # the model can run shell commands (each run asks)
+    python loom.py <dir> --agentic         # agentic mode: auto-approved writes and commands, unattended; replies self-resume
     python -m unittest discover -v         # run the test suite
 
 Every secret and the harness's own configuration live in `config/`, a directory
@@ -72,10 +83,13 @@ path the same way. Plans are saved to `.loom-temp/plan.md`; the /paste buffer is
     core/
       agent.py         the conversation loop: request body, tool dispatch, usage,
                        and compaction
-      prompts.py       every fixed text sent to the model (system prompt, notes)
+      prompts.py       every fixed text sent to the model (built by system_prompt()
+                       from the run's flags; system prompt, mode notes)
       session.py       the loop's state: plan mode, pending paste, plan saving
-      tools.py         the tool schemas and the dispatch allowlist
-      workspace.py     the sandbox and the six tools; takes an injected approver
+      tools.py         the tool schemas (all_tools(commands)), the dispatch allowlist
+      commands.py      the shell-command runner: the one subprocess-using module
+      workspace.py     the sandbox and the file tools; takes an injected approver
+                       and, when commands are enabled, the command runner
       redact.py        the redaction filter and its config loader
     api/
       http_client.py   shared HTTP plumbing: errors, retries, the streaming POST
@@ -130,6 +144,30 @@ loom.py is the only module that ties them together.
   answered by the harness: every write is approved (the auto-approver prints
   the message and the exec-risk note instead of the question), while the
   tripwire notes and everything else here are unchanged.
+- Shell commands are the one execution channel, and only when enabled
+  (`--allow-commands`, or `--agentic`, which implies it): `run_command`
+  delegates to the injected runner (`core/commands.py`), which pins the
+  working directory to the workspace root, closes stdin, caps the run in time
+  (120 s default, 600 s ceiling) and output (head+tail of 400 lines /
+  32 KB), confirms through the same approver with the command text in place
+  of a diff, and refuses commands whose text names `.git`, `config/`, or the
+  paste buffer. That filter is best effort, not a sandbox — a shell reaches
+  whatever the user account can reach, through escapes this filter cannot
+  parse — so isolation is the machine's job; autoloom's target deployment is
+  a VM with limited networking. A session without the flag is offered no
+  `run_command` at all, and a stray call is refused by the workspace.
+- Inside that channel, a git guard keeps main where it is: it refuses `git
+  push` refspecs whose target is main (and the all-branches `--all`,
+  `--branches` and `--mirror` forms), `git branch` surgery on main (delete,
+  rename, force-move), and any mutating git subcommand (`commit`, `merge`,
+  `rebase`, `reset`, …, and a bare `push`, which names the current branch)
+  made while the session is on main — each refusal tells the model to cut its
+  own branch instead. Read-only git and work on the model's own branches run
+  normally; the branch-name check is a harness-issued `git rev-parse`, and
+  the branch names default to `main` and `master` (`--main-branch` overrides).
+  Like the rest, it is best effort — git driven from `python -c` or through
+  an alias escapes it; the machine, and in the target deployment the VM's
+  limits, provide the isolation.
 - Console output is sanitized (`style.sanitize`): control characters a
   terminal would act on are stripped from every model- or file-controlled
   string, and escape sequences are shown as their visible symbol (␛). Text
@@ -150,10 +188,14 @@ loom.py is the only module that ties them together.
 `python -m unittest discover -v` pins the sandbox invariants (containment,
 blocked and protected paths, case-insensitive refusal, redaction-before-
 truncation-and-match, line-number agreement, the read caps, encoding
-round-trips), the tool dispatch allowlist, the redaction filter, the Ollama
+round-trips), the tool dispatch allowlist (including the commands
+enabled/disabled gate), the command runner (validation, the denial filter,
+the approval ask, and the time and output caps, with the real shell touched
+only by a handful of python one-liners), the redaction filter, the Ollama
 and Anthropic message translations (the Anthropic one with a fake SSE stream),
 the agent turn loop (with a fake client, including calls the API did not
-type-check), the session state machine, and agentic mode's prompt variant
-(differing from the shared prompt in exactly the approval rule). Run them
+type-check), the session state machine, and agentic mode's prompt variants
+(each differing from its interactive counterpart in exactly the approval
+rule). Run them
 before and after any
-change under `core/` — they are the acceptance criteria for refactors. 
+change under `core/` — they are the acceptance criteria for refactors.

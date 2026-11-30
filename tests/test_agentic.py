@@ -25,10 +25,14 @@ from loom import make_approver
 from core.agent import Agent
 from core.prompts import (
     AGENTIC_APPROVAL_RULE,
+    AGENTIC_COMMAND_APPROVAL_RULE,
+    COMMAND_TOOL_BULLET,
     CONTINUE_MESSAGE,
     SYSTEM_PROMPT,
     USER_APPROVAL_RULE,
-    agentic_system_prompt,
+    USER_COMMAND_APPROVAL_RULE,
+    _AGENTIC_GIT_RULE,
+    system_prompt,
 )
 
 from tests.test_agent import FakeClient
@@ -36,7 +40,13 @@ from tests.util import WorkspaceTest, make_workspace
 
 
 class AgenticPromptTest(unittest.TestCase):
-    """The variant is assembled from the shared prompt with one rule swapped."""
+    """The agentic variant is assembled with exactly one rule swapped.
+
+    system_prompt() builds every shape: agentic swaps only the approval rule
+    for its automatic counterpart, and the commands flag adds the run_command
+    bullet and its rules. These pins keep each agentic variant one line from
+    its interactive counterpart, so agentic mode rewrites nothing else.
+    """
 
     def test_the_shared_prompt_holds_the_user_rule(self) -> None:
         # Pins the splice: if SYSTEM_PROMPT's bullet is ever reworded without
@@ -44,23 +54,64 @@ class AgenticPromptTest(unittest.TestCase):
         # agentic mode would describe the wrong approval policy.
         self.assertIn(USER_APPROVAL_RULE, SYSTEM_PROMPT)
 
-    def test_the_variant_differs_by_exactly_the_rule_line(self) -> None:
+    def test_the_agentic_variant_differs_by_exactly_the_rule_line(self) -> None:
         # The preservation guarantee for the prompt: every line but the rule is
         # carried over untouched, so agentic mode rewrites nothing else.
         shared = SYSTEM_PROMPT.split("\n")
-        agentic = agentic_system_prompt().split("\n")
+        agentic = system_prompt(agentic=True).split("\n")
         self.assertEqual(len(shared), len(agentic))
         differing = [i for i, (a, b) in enumerate(zip(shared, agentic)) if a != b]
         self.assertEqual(differing, [shared.index(USER_APPROVAL_RULE)])
         self.assertEqual(agentic[differing[0]], AGENTIC_APPROVAL_RULE)
 
+    def test_the_commands_pair_differs_by_exactly_the_rule_line(self) -> None:
+        # With commands enabled (--agentic implies them), the same guarantee:
+        # the agentic prompt differs from the interactive commands prompt by
+        # the one bullet that names who approves writes and command runs.
+        interactive = system_prompt(commands=True).split("\n")
+        agentic = system_prompt(agentic=True, commands=True).split("\n")
+        self.assertEqual(len(interactive), len(agentic))
+        differing = [i for i, (a, b) in enumerate(zip(interactive, agentic)) if a != b]
+        self.assertEqual(differing, [interactive.index(USER_COMMAND_APPROVAL_RULE)])
+        self.assertEqual(agentic[differing[0]], AGENTIC_COMMAND_APPROVAL_RULE)
+        # The agentic command rule is the one a command-enabled run sends.
+        self.assertIn(AGENTIC_COMMAND_APPROVAL_RULE, agentic)
+        self.assertNotIn(USER_COMMAND_APPROVAL_RULE, agentic)
+
     def test_the_rules_are_single_bullet_lines(self) -> None:
         # Each spliced rule is exactly one line of the "Rules of the workspace"
         # section: a bullet with no line break, or the assembly would misalign.
-        for rule in (USER_APPROVAL_RULE, AGENTIC_APPROVAL_RULE):
+        for rule in (
+            USER_APPROVAL_RULE,
+            AGENTIC_APPROVAL_RULE,
+            USER_COMMAND_APPROVAL_RULE,
+            AGENTIC_COMMAND_APPROVAL_RULE,
+        ):
             with self.subTest(rule=rule):
                 self.assertTrue(rule.startswith("- "))
                 self.assertNotIn("\n", rule)
+
+    def test_commands_adds_the_run_command_bullet_and_rules(self) -> None:
+        # The tool bullet, statelessness rule, verify bullet and reply rule all
+        # join only when commands are enabled, and the no-commands prompt never
+        # names run_command at all (the opener says "run commands", with a
+        # space — a different string).
+        self.assertNotIn(COMMAND_TOOL_BULLET, SYSTEM_PROMPT)
+        self.assertNotIn("run_command", SYSTEM_PROMPT)
+        for shape in (system_prompt(commands=True), system_prompt(agentic=True, commands=True)):
+            with self.subTest(prompt=shape[:60]):
+                self.assertIn(COMMAND_TOOL_BULLET, shape)
+                self.assertIn("run_command", shape)
+
+    def test_the_git_rule_joins_only_the_agentic_commands_prompt(self) -> None:
+        # Agentic mode is where the model learns its git contract: own
+        # branches, never main. The interactive commands prompt stays silent
+        # about it (its refusals teach it), and a no-commands run has no git
+        # channel to describe.
+        self.assertIn(_AGENTIC_GIT_RULE, system_prompt(agentic=True, commands=True))
+        self.assertNotIn(_AGENTIC_GIT_RULE, system_prompt(commands=True))
+        self.assertNotIn(_AGENTIC_GIT_RULE, SYSTEM_PROMPT)
+        self.assertNotIn(_AGENTIC_GIT_RULE, system_prompt(agentic=True))
 
 
 class AgentPromptTest(unittest.TestCase):
@@ -93,9 +144,10 @@ class AgentPromptTest(unittest.TestCase):
     def test_the_agentic_prompt_is_used_when_given(self) -> None:
         # Both prompt-carrying bodies share the agent's system_prompt, so a
         # compact inside an agentic session describes the agentic run too.
-        agent = self.make_agent(system_prompt=agentic_system_prompt())
-        self.assertEqual(agent.request_body()["system"], agentic_system_prompt())
-        self.assertEqual(agent.compact_body("note")["system"], agentic_system_prompt())
+        agent = self.make_agent(system_prompt=system_prompt(agentic=True, commands=True))
+        expected = system_prompt(agentic=True, commands=True)
+        self.assertEqual(agent.request_body()["system"], expected)
+        self.assertEqual(agent.compact_body("note")["system"], expected)
 
 
 class AgenticApprovalTest(unittest.TestCase):
@@ -111,6 +163,21 @@ class AgenticApprovalTest(unittest.TestCase):
         self.assertFalse(never.called)
         self.assertIn("[auto-approved]", out.getvalue())
         self.assertIn("may be executed", out.getvalue())
+
+    def test_every_command_run_is_approved_without_asking(self) -> None:
+        approver = make_approver(auto_approve=True)
+        with redirect_stdout(io.StringIO()) as out, mock.patch("builtins.input") as never:
+            self.assertTrue(
+                approver(
+                    "Model wants to run a shell command (2s timeout): python tests.py",
+                    [],
+                    None,
+                    ask="Run this command? [Y/n] ",
+                )
+            )
+        self.assertFalse(never.called)
+        self.assertIn("[auto-approved]", out.getvalue())
+        self.assertIn("python tests.py", out.getvalue())
 
 
 class AutoContinueTest(WorkspaceTest):

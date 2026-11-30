@@ -10,10 +10,10 @@ from core.prompts import (
     COMPACT_SUMMARY_NOTE,
     CONTINUE_MESSAGE,
     PLAN_APPROVED_NOTE,
-    PLAN_FEEDBACK_NOTE,
-    PLAN_NOTE,
-    READ_ONLY_NOTE,
     SYSTEM_PROMPT,
+    plan_feedback_note,
+    plan_note,
+    read_only_note,
 )
 from core.redact import Redactor
 from core.tools import TOOLS, run_tool
@@ -26,8 +26,10 @@ MAX_TOKENS = 16000
 # so this caps a runaway turn while leaving room for a long, legitimate sweep.
 MAX_AUTO_CONTINUES = 10
 
-# Tools that change files. Refused by name in read-only messages (/talk, /plan)
-# so the tool list itself can stay identical in every request.
+# Tools that change files, plus the one that runs commands: refused by name in
+# read-only messages (/talk, /plan) so the tool list itself can stay identical
+# in every request. A command counts like a write here — it can install,
+# delete, build or dial out — so read-only means no execution either.
 WRITE_TOOLS = {"write_file", "edit_file", "append_file"}
 
 
@@ -58,6 +60,8 @@ class Agent:
         redactor: Redactor | None = None,
         system_prompt: str = SYSTEM_PROMPT,
         agentic: bool = False,
+        tools: list | None = None,
+        commands_enabled: bool = False,
     ):
         self.client = client
         self.workspace = workspace
@@ -90,6 +94,15 @@ class Agent:
         # by the output limit is resumed with the same fixed nudge, bounded by
         # MAX_AUTO_CONTINUES, instead of waiting for the user to type /continue.
         self.agentic = agentic
+        # The tool definitions request_body() sends: the six base tools, plus
+        # run_command when the harness enabled command execution (loom.py
+        # passes all_tools(commands_enabled)). The model is never offered a
+        # tool the session cannot run, and run_tool's allowlist refuses any
+        # name it does not know regardless.
+        self.tools = list(tools) if tools is not None else list(TOOLS)
+        # Whether run_command exists in this session: the read-only and plan
+        # notes name it when it does, so their wording describes the run.
+        self.commands_enabled = commands_enabled
 
     def set_model(self, model: str) -> None:
         """Switch the model used for later messages (/model, like --model at startup).
@@ -103,7 +116,8 @@ class Agent:
     def send(self, user_text: str, read_only: bool = False, plan: str | None = None) -> None:
         """Run one user turn, then print the context size and the output usage.
 
-        With read_only, the model may list and read files but every write is refused.
+        With read_only, the model may list and read files but every write and,
+        when the session has run_command, every command run is refused.
         plan selects the planning behaviour, where each note is prepended to the user
         text:
           "start"    /plan <task>: answer with a concise implementation plan (read-only)
@@ -126,13 +140,13 @@ class Agent:
         if self.redactor:
             user_text = self.redactor.redact(user_text)
         if plan == "start":
-            user_text = PLAN_NOTE + user_text
+            user_text = plan_note(self.commands_enabled) + user_text
         elif plan == "update":
-            user_text = PLAN_FEEDBACK_NOTE + user_text
+            user_text = plan_feedback_note(self.commands_enabled) + user_text
         elif plan == "approved":
             user_text = PLAN_APPROVED_NOTE + user_text
         elif read_only:
-            user_text = READ_ONLY_NOTE + user_text
+            user_text = read_only_note(self.commands_enabled) + user_text
         try:
             self.run_turn(user_text, turn_usage)
         finally:
@@ -229,13 +243,13 @@ class Agent:
 
     def request_body(self) -> dict:
         """The body sent to the client: the model, the output limit, the system
-        prompt, the tool definitions, and the conversation so far. Thinking is
-        client-side state (OllamaClient.think), set outside the body."""
+        prompt, this session's tool definitions, and the conversation so far.
+        Thinking is client-side state (OllamaClient.think), set outside the body."""
         return {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
             "system": self.system_prompt,
-            "tools": TOOLS,
+            "tools": self.tools,
             "messages": self.messages,
         }
 
@@ -326,6 +340,13 @@ class Agent:
                 shown_path = tool_input.get("path", ".")
                 shown = tool_input.get("pattern", "")
                 shown = f"{shown} in {shown_path}" if shown_path != "." else shown
+            elif name == "run_command":
+                # The command text is the interesting part of the echo; a long
+                # one is cut here, and the approver (which shows the full text
+                # in its own prompt) is fed the input uncut.
+                shown = tool_input.get("command", "")
+                if isinstance(shown, str) and len(shown) > 200:
+                    shown = shown[:200] + "..."
             else:
                 shown = tool_input.get("path", "")
             # The echo line is printed before the tools validate anything, and
@@ -337,6 +358,8 @@ class Agent:
             try:
                 if self.read_only and name in WRITE_TOOLS:
                     raise ToolError("writes are disabled: this message is read-only (sent with /talk or /plan)")
+                if self.read_only and name == "run_command":
+                    raise ToolError("commands are disabled: this message is read-only (sent with /talk or /plan)")
                 result = run_tool(self.workspace, name, tool_input)
                 if self.redactor:
                     result = self.redactor.redact_content(result)

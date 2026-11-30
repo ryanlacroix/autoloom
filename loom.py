@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""A minimal, locked-down agentic coding harness for Ollama Cloud models.
+"""The autoloom harness: loom's locked-down agentic coding harness, plus one
+deliberate capability — running shell commands.
 
-The model gets exactly six tools, all confined to a single workspace directory:
+The model gets loom's six file tools, all confined to a single workspace
+directory:
   - list_directory: list entries in a directory
   - read_file:      read a text file (UTF-8, or the fallback encoding, cp1252 by default),
                     paged by line (offset/limit) so files of any size are readable in slices
@@ -14,20 +16,36 @@ The model gets exactly six tools, all confined to a single workspace directory:
   - append_file:    add text to the end of a file, or create it; a long file can be
                     written in several chunks, one per model response
 
-There is deliberately no tool for running commands: no module here calls
-os.system / exec / eval, and the sole subprocess in the whole codebase is the
-/paste editor launcher, started by the harness alone and never given model-supplied
-input. The model can only read and write files inside the workspace; any path that
-resolves outside it (via "..", absolute paths, or symlinks) is rejected. The .git
-directory is off limits too — its config and hooks are a command-execution vector —
-and search never follows symlinks or reads blocked or protected files, so the walk
-cannot reach anything outside the workspace either.
+The one autoloom deviation, off by default: run_command runs the model's shell
+commands inside the workspace, so it can run the project's own tests or builds
+and iterate on them itself. --allow-commands enables it; --agentic implies it
+and auto-approves runs like writes. Every run is confirmed by the same approver
+every write goes through, each run is stateless — a fresh shell in the workspace
+root with stdin closed, bounded in time and output — and a best-effort pre-filter
+refuses commands naming .git or config/. Its git guard keeps main where it is
+(commits made on main and pushes to main are refused; the model is told to work
+on its own branches, and --main-branch renames the protected branch). This is
+not a sandbox: a shell reaches
+whatever the user account can, so the real isolation is the machine's job —
+autoloom's target deployment is a VM with limited networking. The execution code
+lives in one module, core/commands.py, so loom's rule "find what runs commands
+by finding what starts subprocesses" keeps working; the only other subprocess in
+the codebase is the /paste editor launcher, started by the harness alone and
+never given model-supplied input.
 
-Approval: by default every write is confirmed by a diff prompt. --yes auto-approves
-writes, and --agentic implies that and is agentic mode as a whole — the model works
-unattended, and its system prompt swaps the approval rule so it carries the task
-through instead of pausing. Without either flag, the interactive flow is exactly
-loom's.
+The model can still only list, read and write files inside the workspace; any
+path that resolves outside it (via "..", absolute paths, or symlinks) is
+rejected. The .git directory is off limits too — its config and hooks are a
+command-execution vector — and search never follows symlinks or reads blocked
+or protected files, so the walk cannot reach anything outside the workspace
+either.
+
+Approval: by default every write is confirmed by a diff prompt, and every
+command run (when enabled) is confirmed by a prompt showing the command. --yes
+auto-approves both, and --agentic implies that and is agentic mode as a whole —
+the model works unattended, and its system prompt swaps the approval rule so it
+carries the task through instead of pausing. Without either flag, the
+interactive flow is exactly loom's.
 
 Auth: the harness reads every secret, and its own configuration, from config/ —
 a directory inside this repo that is in .gitignore and invisible to the model
@@ -56,13 +74,15 @@ from pathlib import Path
 
 from ui import splash, style
 from core.agent import Agent
-from core.prompts import CONTINUE_MESSAGE, SYSTEM_PROMPT, agentic_system_prompt
+from core.commands import MAIN_BRANCHES, CommandRunner
+from core.prompts import CONTINUE_MESSAGE, system_prompt
 from core.session import PASTE_FILE, TEMP_DIR, Session, Submit
 from api.anthropic_client import AnthropicClient, load_endpoint_config
 from api.http_client import APIConnectionError, APIError
 from api.models import OLLAMA_DEFAULT_MODEL, OLLAMA_MODELS, format_tokens
 from api.ollama_client import OllamaClient, load_ollama_config
 from core.redact import Redactor, load_redactions
+from core.tools import all_tools
 from core.workspace import EXEC_RISK_NAMES, Workspace
 
 try:
@@ -193,19 +213,27 @@ def harness_source_names() -> tuple[str, ...]:
 
 
 def make_approver(auto_approve: bool):
-    """Build the write approver the harness passes to the Workspace.
+    """Build the write/command approver the harness passes to the Workspace.
 
-    The approver is the one human control over the model's writes: it shows the
-    coloured diff of just the areas that changed and asks, or with --yes (or
-    --agentic, which implies it) prints an auto-approved note instead of asking.
-    diff_lines is the pre-rendered
+    The approver is the one human control over the model's writes and its
+    command runs: it shows the coloured diff of just the areas that changed
+    and asks, or with --yes (or --agentic, which implies it) prints an
+    auto-approved note instead of asking. diff_lines is the pre-rendered
     output of diff.render_diff; an empty list means nothing changes at line
-    level (e.g. a new empty file). risk_note, when set, flags a write to a file
-    that may be executed later (a build or test entry file): the diff it sits
-    above is the user's one chance to check it.
+    level (e.g. a new empty file, or a command run, whose prompt shows the
+    command text itself instead of a diff). risk_note, when set, flags a write
+    to a file that may be executed later (a build or test entry file): the
+    diff it sits above is the user's one chance to check it. ask names the
+    question line — "Run this command?" for a command run, the write question
+    when None.
     """
 
-    def approve(message: str, diff_lines: list[str], risk_note: str | None = None) -> bool:
+    def approve(
+        message: str,
+        diff_lines: list[str],
+        risk_note: str | None = None,
+        ask: str | None = None,
+    ) -> bool:
         if auto_approve:
             print(f"  {style.dim('[auto-approved]')} {style.sanitize(message)}")
             if risk_note:
@@ -219,7 +247,7 @@ def make_approver(auto_approve: bool):
         # Like every prompt the user types at, the question is preceded by a blank line.
         print()
         try:
-            answer = input(style.prompt("  Allow this write? [Y/n] ", style.BOLD)).strip().lower()
+            answer = input(style.prompt(f"  {ask or 'Allow this write? [Y/n] '}", style.BOLD)).strip().lower()
         except EOFError:
             return False
         # Enter alone is the default yes. Only an explicit no (or any
@@ -479,10 +507,25 @@ def main() -> None:
     parser.add_argument(
         "--agentic",
         action="store_true",
-        help="agentic mode: every file write is approved automatically, without the diff "
-        "review --yes also skips, and replies cut off by the output limit continue "
-        "automatically (up to 10 times); the model works unattended and reports what "
-        "it changed",
+        help="agentic mode: every file write and command run is approved automatically, "
+        "without the diff review --yes also skips, and replies cut off by the output "
+        "limit continue automatically (up to 10 times); also implies --allow-commands, "
+        "since an unattended run needs to test its own work; the model reports what "
+        "it changed and ran",
+    )
+    parser.add_argument(
+        "--allow-commands",
+        action="store_true",
+        help="let the model run shell commands in the project directory, so it can run "
+        "the project's own tests and build and iterate on them: each run is confirmed "
+        "like a write (--agentic implies this flag and auto-approves the runs)",
+    )
+    parser.add_argument(
+        "--main-branch",
+        default=None,
+        help="the branch name(s) the git guard keeps from moving — the model may work on "
+        "its own branches but never on main, and pushes to main are blocked "
+        f"(comma-separated; default: {', '.join(MAIN_BRANCHES)})",
     )
     parser.add_argument(
         "--talk",
@@ -600,11 +643,26 @@ def main() -> None:
     if SCRIPT_DIR == resolved_root or resolved_root in SCRIPT_DIR.parents:
         exec_risk_names = EXEC_RISK_NAMES + harness_source_names()
 
+    # Command execution: --agentic implies it (an unattended run must be able
+    # to test its own work), --allow-commands opts in on its own. The tool
+    # list, the system prompt, the Workspace's runner and the splash all come
+    # from this one switch, so they cannot drift apart. A run without either
+    # flag has no run_command at all, exactly as loom's did.
+    commands_enabled = args.agentic or args.allow_commands
+    # The branches the git guard protects: default main and master, or the
+    # names the user gave (--main-branch), so a repo whose integration branch
+    # is named otherwise is guarded the same way. Names are freed of
+    # whitespace and deduplicated.
+    main_branches = MAIN_BRANCHES
+    if args.main_branch:
+        main_branches = tuple(dict.fromkeys(n.strip() for n in args.main_branch.split(",") if n.strip()))
+
     workspace = Workspace(
         root,
         # --yes or --agentic: every write approved without asking (--agentic is
         # agentic mode, so the auto-approval is implied). Without either flag the
-        # interactive diff prompt is asked, exactly as before.
+        # interactive diff prompt is asked, exactly as before — and, with
+        # commands enabled, every command run asks on the same prompt.
         approver=make_approver(args.yes or args.agentic),
         fallback_encoding=args.fallback_encoding,
         # search and read_file redact configured strings BEFORE their length cuts
@@ -634,6 +692,12 @@ def main() -> None:
         # a project's own "config" directory stays reachable.
         protected_dirs=(CONFIG_DIR,),
         exec_risk_names=exec_risk_names,
+        # The shell-command runner (core/commands.py): present only when
+        # command execution is enabled, so absence is the gate run_command
+        # refuses on. The runner holds only the working directory and the
+        # protected branch names; execution, time and output caps live in it,
+        # approval still lives here.
+        commands=CommandRunner(root, main_branches=main_branches) if commands_enabled else None,
     )
     # The client talks to whichever API was chosen: Ollama Cloud by default, or
     # the --api-config endpoint. Each provider's config file holds its key, and
@@ -647,13 +711,17 @@ def main() -> None:
         model=args.model,
         show_thinking=not args.hide_thinking,
         redactor=redactor,
-        # --agentic swaps the approval rule in the system prompt: writes are
-        # auto-approved, so the model is told to carry the task through instead
-        # of pausing to ask permission. The default is the shared prompt, so a
-        # run without the flag sends exactly what loom sent.
-        system_prompt=agentic_system_prompt() if args.agentic else SYSTEM_PROMPT,
-        # ...and turns on run_turn's automatic /continue for cut-off replies.
+        # The system prompt is assembled for the run's shape: commands on adds
+        # the run_command bullet and its rules, agentic swaps the approval
+        # rule. A run without either flag sends exactly what loom sent.
+        system_prompt=system_prompt(agentic=args.agentic, commands=commands_enabled),
+        # The tool definitions follow the same switch: run_command is offered
+        # only when the session can actually run it.
+        tools=all_tools(commands_enabled),
+        # ...and --agentic turns on run_turn's automatic /continue for
+        # cut-off replies.
         agentic=args.agentic,
+        commands_enabled=commands_enabled,
     )
 
     splash.print_splash()
@@ -674,11 +742,21 @@ def main() -> None:
         state = "no entries yet" if args.redact_file.exists() else "file not found"
         print(f"{style.bold('Redaction:')} none {style.dim(f'({args.redact_file}: {state})')}")
     print()
-    print(style.dim("The model can read and write files here only. No commands can be run, and .git is protected."))
+    if commands_enabled:
+        if args.yes or args.agentic:
+            print(
+                style.warning(
+                    "Command execution is enabled: shell runs are auto-approved, like writes, without a review."
+                )
+            )
+        else:
+            print(style.warning("Command execution is enabled: every shell run asks, like a write."))
+    else:
+        print(style.dim("The model can read and write files here only. No commands can be run, and .git is protected."))
     if args.agentic:
-        print(style.warning("Agentic mode: every write is auto-approved, without a diff review."))
+        print(style.warning("Agentic mode: writes and command runs are auto-approved; cut-off replies continue on their own; git work goes on the model's own branches — main is protected."))
     if args.talk:
-        print(style.warning("Read-only mode: every message behaves like /talk; no files can be changed."))
+        print(style.warning("Read-only mode: every message behaves like /talk; no files can be changed, and no commands can run."))
     else:
         print(style.dim("Start a message with /talk to ask, or /plan to get a plan to approve, without any files being changed."))
     print(style.dim("Type /help to list commands, /reset to clear the conversation, /exit to quit."))

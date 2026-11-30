@@ -44,6 +44,22 @@ class ApprovePromptTest(unittest.TestCase):
             approver("a message", [])
         self.assertIn("[Y/n]", asked.call_args[0][0])
 
+    def test_a_command_run_asks_with_the_command_question(self) -> None:
+        # The same approver serves both: a command run passes its own question
+        # line (its prompt also shows the command text in the message).
+        approver = make_approver(auto_approve=False)
+        with mock.patch("builtins.input", return_value="") as asked:
+            self.assertTrue(
+                approver(
+                    "Model wants to run a shell command (2s timeout): echo hi",
+                    [],
+                    None,
+                    ask="Run this command? [Y/n] ",
+                )
+            )
+        self.assertIn("Run this command?", asked.call_args[0][0])
+        self.assertNotIn("Allow this write?", asked.call_args[0][0])
+
     def test_auto_approve_never_asks(self) -> None:
         approver = make_approver(auto_approve=True)
         with redirect_stdout(io.StringIO()) as out, mock.patch("builtins.input") as never:

@@ -4,6 +4,10 @@ The file tools are the base capability; shell commands are the one deliberate
 extension, and only when the harness passes a runner: run_command delegates to
 an injected CommandRunner (core/commands.py) — the model's test-and-iterate
 channel — still confirmed by the same approver every write goes through.
+Screen capture is the same shape once more: screenshot delegates to an injected
+ScreenRunner (core/screen.py), the model's window-watching channel, gated by the
+runner's absence exactly like command execution, and confirmed by the same
+approver too.
 
 Also handles text encodings (UTF-8, or a fallback such as cp1252) and line
 endings, so files are written back in the format they were read in. Every
@@ -31,8 +35,11 @@ from ui.diff import render_diff
 # The command runner is optional and arrives fully built (core/commands.py):
 # only its type is named here, because commands.py imports ToolError and the
 # Approver alias from this module, so a runtime import would be circular.
+# The screen runner (core/screen.py) is the same shape: it imports this
+# module's aliases too, so its Workspace type is named here only for the checks.
 if TYPE_CHECKING:
     from core.commands import CommandRunner
+    from core.screen import ScreenRunner
 
 MAX_READ_BYTES = 1_000_000
 MAX_WRITE_BYTES = 1_000_000
@@ -168,6 +175,7 @@ class Workspace:
         exec_risk_parts: tuple[str, ...] = EXEC_RISK_PARTS,
         redactor: Redactor | None = None,
         commands: "CommandRunner | None" = None,
+        screen: "ScreenRunner | None" = None,
     ):
         self.root = root.resolve()
         # Asked before every write; True allows it (see the Approver note above).
@@ -206,6 +214,11 @@ class Workspace:
         # command execution is enabled: run_command refuses without one, so
         # absence is the gate, and the runner owns the execution itself.
         self.commands = commands
+        # The screen-capture runner (core/screen.py), present only when screen
+        # capture is enabled and the platform has a backend: screenshot refuses
+        # without one — the same absence-is-the-gate pattern, and the runner
+        # owns the capture itself.
+        self.screen = screen
 
     def _denial(self, resolved: Path) -> str | None:
         """Why a resolved path may not be touched, or None when it may be.
@@ -226,7 +239,7 @@ class Workspace:
         if any(part.lower() in self.protected_parts for part in resolved.relative_to(self.root).parts):
             return "inside a protected directory (git config and hooks are a command-execution vector)"
         if any(at_or_under(key, directory) for directory in self.protected_dirs):
-            return "inside a protected directory (the harness's configuration)"
+            return "inside a protected directory (the harness's configuration or scratch state)"
         return None
 
     def resolve(self, rel_path: str) -> Path:
@@ -621,6 +634,25 @@ class Workspace:
                 "--allow-commands (or --agentic, which implies it)"
             )
         return self.commands.run(command, timeout_seconds, self.approver)
+
+    def screenshot(self, window: str | None = None, wait_seconds: int = 0) -> str:
+        """Capture the screen through the injected runner, when there is one.
+
+        The one tool here that is not confined by this class's path checks, in
+        the same shape as run_command: delegation is unconditional once a runner
+        was passed in (loom.py only does that when screen capture is enabled
+        AND a platform backend exists), so the gate is self.screen being None —
+        a call without one is refused with the note naming the flags that would
+        have enabled it. The approver still belongs to this Workspace and is
+        handed to the runner per run, so capture approval stays the same one
+        control as write and command approval.
+        """
+        if self.screen is None:
+            raise ToolError(
+                "screen capture is not enabled in this session: start the harness with "
+                "--allow-screenshot (or --agentic, which implies it)"
+            )
+        return self.screen.run(window, wait_seconds, self.approver)
 
     def write_file(self, path: str, content: str) -> str:
         """Create a file, or overwrite one with the complete new contents.

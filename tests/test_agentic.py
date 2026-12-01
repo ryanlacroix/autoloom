@@ -28,6 +28,7 @@ from core.prompts import (
     AGENTIC_COMMAND_APPROVAL_RULE,
     COMMAND_TOOL_BULLET,
     CONTINUE_MESSAGE,
+    SCREENSHOT_TOOL_BULLET,
     SYSTEM_PROMPT,
     USER_APPROVAL_RULE,
     USER_COMMAND_APPROVAL_RULE,
@@ -109,6 +110,25 @@ class AgenticPromptTest(unittest.TestCase):
                 self.assertIn(COMMAND_TOOL_BULLET, shape)
                 self.assertIn("run_command", shape)
 
+    def test_screenshot_adds_its_bullet_only_when_enabled(self) -> None:
+        # The screenshot bullet joins only when screen capture is enabled, on
+        # its own flag — a commands run does not name it, and a capture run may
+        # name it with or without commands (the user can launch the program
+        # themselves; watching is not an execution channel).
+        self.assertNotIn(SCREENSHOT_TOOL_BULLET, SYSTEM_PROMPT)
+        self.assertNotIn("screenshot", SYSTEM_PROMPT)
+        for shape in (system_prompt(commands=True), system_prompt(agentic=True, commands=True)):
+            with self.subTest(prompt=shape[:60]):
+                self.assertNotIn("screenshot", shape)
+        for shape in (
+            system_prompt(screenshot=True),
+            system_prompt(agentic=True, screenshot=True),
+            system_prompt(commands=True, screenshot=True),
+            system_prompt(agentic=True, commands=True, screenshot=True),
+        ):
+            with self.subTest(prompt=shape[:60]):
+                self.assertIn(SCREENSHOT_TOOL_BULLET, shape)
+
     def test_the_git_rule_joins_only_the_agentic_commands_prompt(self) -> None:
         # Agentic mode is where the model learns its git contract: own
         # branches, never main. The interactive commands prompt stays silent
@@ -135,6 +155,28 @@ class AgenticPromptTest(unittest.TestCase):
         for text in (DRIVE_NOTE, continue_plan_note(True), continue_plan_note(False)):
             self.assertNotIn(text, SYSTEM_PROMPT)
 
+    def test_the_one_line_diff_holds_through_the_screenshot_flag(self) -> None:
+        # The screenshot flag only inserts a tool bullet; with it held in place
+        # (same screenshot setting), agentic still differs from interactive by
+        # the rule line alone — the bullet is part of both prompts then.
+        for screenshot in (False, True):
+            interactive = system_prompt(commands=True, screenshot=screenshot).split("\n")
+            agentic = system_prompt(agentic=True, commands=True, screenshot=screenshot).split("\n")
+            self.assertEqual(len(interactive), len(agentic))
+            differing = [i for i, (a, b) in enumerate(zip(interactive, agentic)) if a != b]
+            self.assertEqual(differing, [interactive.index(USER_COMMAND_APPROVAL_RULE)])
+
+    def test_the_notes_name_screenshot_only_when_offered(self) -> None:
+        # The disabling notes name the tools the run actually has: a session
+        # without capture neither offers it at dispatch nor mentions it here.
+        for note in (read_only_note, plan_note, plan_feedback_note):
+            for commands in (False, True):
+                for screenshot in (False, True):
+                    with self.subTest(note=note.__name__, commands=commands, screenshot=screenshot):
+                        text = note(commands, screenshot)
+                        self.assertEqual(("screenshot" in text), screenshot)
+                        self.assertTrue(text.startswith("["))
+
     def test_every_prompt_shape_and_note_assembles(self) -> None:
         # The assembler joins tuples; a list slipped into a splice crashed
         # loom.py at import (tuple + list is a TypeError and
@@ -143,14 +185,15 @@ class AgenticPromptTest(unittest.TestCase):
         # test time rather than at first launch.
         for agentic in (False, True):
             for commands in (False, True):
-                with self.subTest(agentic=agentic, commands=commands):
-                    prompt = system_prompt(agentic=agentic, commands=commands)
-                    self.assertTrue(prompt.startswith("You are a coding assistant"))
-                    self.assertIn("## The tools", prompt)
-                    self.assertIn("## Rules of the workspace", prompt)
-                    self.assertIn("## Working method", prompt)
-                    self.assertIn("## Replies", prompt)
-        for note in (read_only_note, plan_note, plan_feedback_note, continue_plan_note):
+                for screenshot in (False, True):
+                    with self.subTest(agentic=agentic, commands=commands, screenshot=screenshot):
+                        prompt = system_prompt(agentic=agentic, commands=commands, screenshot=screenshot)
+                        self.assertTrue(prompt.startswith("You are a coding assistant"))
+                        self.assertIn("## The tools", prompt)
+                        self.assertIn("## Rules of the workspace", prompt)
+                        self.assertIn("## Working method", prompt)
+                        self.assertIn("## Replies", prompt)
+        for note in (read_only_note, plan_note, plan_feedback_note):
             with self.subTest(note=note.__name__):
                 self.assertTrue(note(False).startswith("["))
                 self.assertTrue(note(True).startswith("["))

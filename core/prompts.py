@@ -3,9 +3,11 @@
 The system prompt is assembled by system_prompt() from the pieces a run's
 flags select: the opener says which capabilities the model actually has,
 run_command appears in the tools section only when command execution is
-enabled (--allow-commands, or --agentic, which implies it), and the approval
-rule names writes and commands together. Agentic mode differs from its
-interactive counterpart by exactly one spliced line — the approval rule —
+enabled (--allow-commands, or --agentic, which implies it), screenshot appears
+only when screen capture is enabled and the platform has a capture backend
+(--allow-screenshot, same implication), and the approval rule names writes and
+commands together. Agentic mode differs from its interactive counterpart by
+exactly one spliced line — the approval rule —
 so the assembled prompts describe the run they are sent with and nothing
 else.
 
@@ -20,6 +22,7 @@ the code.
 """
 
 from core.commands import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS
+from core.screen import LUMA_RAMP, MAX_GRID_COLS, MAX_GRID_ROWS, MAX_WAIT_SECONDS
 
 # The one rule agentic mode changes: who approves writes. Both spellings are
 # whole bullets of the rules section, and the prompt constants below splice
@@ -99,6 +102,17 @@ COMMAND_TOOL_BULLET = (
     f"exit status, the duration and the combined output."
 )
 
+SCREENSHOT_TOOL_BULLET = (
+    f"- screenshot(window, wait_seconds): capture the screen — or the one visible window whose title "
+    f"contains `window` (Windows only) — and see it as a coarse luminance map ({MAX_GRID_COLS}x"
+    f"{MAX_GRID_ROWS} cells max of the ramp '{LUMA_RAMP}', dark to light). Use it to watch the visual "
+    f"output of a program you launched with run_command: run it, give wait_seconds (omit for none, at "
+    f"most {MAX_WAIT_SECONDS}s) for a window that needs time to render, then look. The map is "
+    f"downsampled, so read layout, colors and large text, not small text; the full-resolution PNG is "
+    f"saved for the user. Pixels bypass text redaction: whatever is on the display can join the "
+    f"conversation, so capture deliberately."
+)
+
 # The rules section, as whole bullets; the approval rule is spliced in after
 # these as the section's last bullet.
 _RULES_BULLETS = (
@@ -170,20 +184,26 @@ _REPLY_RULE_COMMANDS = (
 )
 
 
-def system_prompt(agentic: bool = False, commands: bool = False) -> str:
+def system_prompt(agentic: bool = False, commands: bool = False, screenshot: bool = False) -> str:
     """The system prompt one session sends, assembled from the pieces its flags
     select.
 
     commands adds the run_command bullet, the statelessness rule, the long-task
     memory rule, the verify bullet and the commands-on opener, so the prompt
-    describes a run that can actually execute; agentic swaps only the approval
-    rule for its automatic counterpart, and an agentic commands run
-    additionally carries the git rule (own branches, never main), so an agentic
-    prompt differs from the interactive prompt of the same shape by those one
-    or two lines. A run without either flag gets exactly loom's prompt
-    (SYSTEM_PROMPT below).
+    describes a run that can actually execute; screenshot adds the screenshot
+    bullet, independently of commands (a run may be able to watch the screen
+    without running anything, or both); agentic swaps only the approval rule
+    for its automatic counterpart, and an agentic commands run additionally
+    carries the git rule (own branches, never main), so an agentic prompt
+    differs from the interactive prompt of the same shape by those one or two
+    lines. A run with no flag gets exactly loom's prompt (SYSTEM_PROMPT below).
     """
-    tool_part = "\n".join(_TOOL_BULLETS + ((COMMAND_TOOL_BULLET,) if commands else ()))
+    tool_bullets = list(_TOOL_BULLETS)
+    if commands:
+        tool_bullets.append(COMMAND_TOOL_BULLET)
+    if screenshot:
+        tool_bullets.append(SCREENSHOT_TOOL_BULLET)
+    tool_part = "\n".join(tool_bullets)
     rules_part = "\n".join(
         _RULES_BULLETS
         + ((_COMMAND_RULES_BULLET,) if commands else ())
@@ -210,34 +230,40 @@ def system_prompt(agentic: bool = False, commands: bool = False) -> str:
 SYSTEM_PROMPT = system_prompt()
 
 
+def _extra_disabled_note(screenshot: bool) -> str:
+    """The tail naming screenshot, appended to a disabling note only when the
+    run offered the tool: a disabled tool that was never offered is not named."""
+    return " Screen capture (screenshot) is disabled too." if screenshot else ""
+
+
 # Prepended to a /talk message. The tool list stays the same in every request,
-# so the write tools (and run_command, when the run has it) are also refused
-# at dispatch.
-def read_only_note(commands: bool = False) -> str:
+# so the write tools (and run_command and screenshot, when the run has them)
+# are also refused at dispatch.
+def read_only_note(commands: bool = False, screenshot: bool = False) -> str:
     if commands:
         return (
             "[Read-only message: answer using list_directory, read_file, and search only. "
             "Do not write or change any files and do not run any commands; the write tools "
             "(write_file, edit_file, append_file) and run_command are disabled for this "
-            "message.]\n\n"
-        )
+            "message."
+        ) + _extra_disabled_note(screenshot) + "]\n\n"
     return (
         "[Read-only message: answer using list_directory, read_file, and search only. "
         "Do not write or change any files; the write tools (write_file, edit_file, append_file) "
-        "are disabled for this message.]\n\n"
-    )
+        "are disabled for this message."
+    ) + _extra_disabled_note(screenshot) + "]\n\n"
 
 
 # Prepended to a /plan message. Also read-only at dispatch: the model may look
 # around the project, but its answer is a plan, not the implementation itself.
-def plan_note(commands: bool = False) -> str:
+def plan_note(commands: bool = False, screenshot: bool = False) -> str:
     disabled = (
         "Do not write or change any files, and do not run any commands; the write tools "
         "(write_file, edit_file, append_file) and run_command are disabled for this message."
         if commands
         else "Do not write or change any files; the write tools (write_file, edit_file, "
         "append_file) are disabled for this message."
-    )
+    ) + _extra_disabled_note(screenshot)
     return (
         "[Plan request: reply with a concise implementation plan, not the implementation. First "
         "look around the project with list_directory, read_file, and search as needed, then answer with: "
@@ -250,14 +276,14 @@ def plan_note(commands: bool = False) -> str:
 
 # Prepended to an ordinary message while a plan is being discussed: the user is
 # refining the plan, not asking for the work to start. Read-only at dispatch too.
-def plan_feedback_note(commands: bool = False) -> str:
+def plan_feedback_note(commands: bool = False, screenshot: bool = False) -> str:
     disabled = (
         "Do not implement it, and do not write or change any files or run any commands; the write "
         "tools (write_file, edit_file, append_file) and run_command are disabled for this message."
         if commands
         else "Do not implement it, and do not write or change any files; the write tools "
         "(write_file, edit_file, append_file) are disabled for this message."
-    )
+    ) + _extra_disabled_note(screenshot)
     return (
         "[Plan update: the user is giving feedback on the implementation plan you proposed. Stay in "
         "planning mode: revise the plan accordingly and present the full revised plan concisely — "

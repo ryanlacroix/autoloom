@@ -7,7 +7,8 @@ from pathlib import Path
 import ui.style
 
 from core.commands import CommandRunner
-from core.workspace import Workspace
+from core.screen import Frame, ScreenRunner
+from core.workspace import ToolError, Workspace
 
 # Several tests assert on painted text (diffs, warnings), and whether colors are
 # on depends on the environment: a terminal turns them on, so the same run could
@@ -64,6 +65,55 @@ def make_command_workspace(root: Path, **overrides) -> Workspace:
     messages) or patch core.commands.subprocess.run.
     """
     kwargs = {"approver": approve_all, "commands": CommandRunner(root)}
+    kwargs.update(overrides)
+    return Workspace(root, **kwargs)
+
+
+def gray_frame(width: int = 100, height: int = 50, value: int = 128) -> Frame:
+    """A one-shade frame for the fake capture: every pixel (value, value, value).
+
+    Rec. 709 luminance of a gray pixel is its value, so value 128 maps to the
+    ramp's middle character — one call pins several results at once.
+    """
+    return (width, height, bytes([value]) * (width * height * 3))
+
+
+def fake_capture(frame: Frame | None = None, fail: str | None = None):
+    """A screen-capture backend for tests: returns a fixed gray frame (or
+    `frame` if given), records each window it was asked for, and raises
+    ToolError(fail) instead when `fail` is set — every shape the runner can see.
+    """
+    captured: list = []
+
+    def capture(window):
+        captured.append(window)
+        if fail:
+            raise ToolError(fail)
+        return frame if frame is not None else gray_frame()
+
+    capture.recorded = captured  # type: ignore[attr-defined]
+    return capture
+
+
+def make_screen_runner(root: Path, **overrides) -> ScreenRunner:
+    """A ScreenRunner over <root>/.shots with the fake capture (loom.py's
+    --allow-screenshot shape, backend faked).
+
+    Keyword overrides go to the constructor: frame= and fail= shape the fake
+    backend; sleep= pins the wait without sleeping.
+    """
+    if "capture" in overrides:
+        capture = overrides.pop("capture")
+    else:
+        capture = fake_capture(overrides.pop("frame", None), overrides.pop("fail", None))
+    return ScreenRunner(Path(root) / ".shots", capture, **overrides)
+
+
+def make_screen_workspace(root: Path, **overrides) -> Workspace:
+    """A Workspace over a temporary root whose writes, command runs and screen
+    captures are approved, with the ScreenRunner wired in (loom.py's
+    --allow-screenshot shape, with a fake capture backend)."""
+    kwargs = {"approver": approve_all, "screen": make_screen_runner(root)}
     kwargs.update(overrides)
     return Workspace(root, **kwargs)
 

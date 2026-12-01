@@ -1,6 +1,7 @@
 """The tools the model may call. Anything not listed here is refused."""
 
 from core.commands import DEFAULT_TIMEOUT_SECONDS, MAX_COMMAND_CHARS, MAX_TIMEOUT_SECONDS
+from core.screen import MAX_GRID_COLS, MAX_GRID_ROWS, MAX_WAIT_SECONDS
 from core.workspace import ToolError, Workspace
 
 TOOLS = [
@@ -186,15 +187,55 @@ COMMAND_TOOL = {
 }
 
 
-def all_tools(commands: bool) -> list:
+SCREENSHOT_TOOL = {
+    "name": "screenshot",
+    "description": (
+        "Capture the screen (or, on Windows, the one visible window whose title contains "
+        "'window', case-insensitively) and see it as a coarse luminance map - use it to watch the "
+        "visual output of a program you launched with run_command: run it, then look. The map is "
+        f"downsampled to at most {MAX_GRID_COLS}x{MAX_GRID_ROWS} cells of the ramp ' .:-=+*#%@' (dark "
+        "to light), so read layout, colors and large text, not small text; the full-resolution PNG is "
+        "saved outside the workspace for the user (you cannot read it). wait_seconds (omit for none, "
+        f"at most {MAX_WAIT_SECONDS}s) pauses before the capture, so a freshly launched window has time "
+        "to render. Each call asks the user (auto-approved in agentic mode), and pixels bypass the "
+        "harness's text redaction: whatever is on the display - any window, not just this project's - "
+        "can end up in the conversation, so capture deliberately."
+    ),
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "window": {
+                "type": "string",
+                "description": "Optional: capture the one visible window whose title contains this text "
+                "(case-insensitively) instead of the whole screen. Windows only; other platforms refuse, "
+                "so fall back to the whole screen.",
+            },
+            "wait_seconds": {
+                "type": "integer",
+                "description": f"Seconds to wait before capturing, so a just-launched window can render; "
+                f"omit for none, at most {MAX_WAIT_SECONDS}s.",
+            },
+        },
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+
+
+def all_tools(commands: bool, screenshot: bool = False) -> list:
     """The tool definitions for one session: the six base tools, plus run_command
     only when command execution is enabled (loom.py: --allow-commands, or --agentic,
-    which implies it). A disabled tool is left out of the request entirely, so the
-    model is never offered an execution channel it cannot use; the dispatch
-    allowlist below still refuses any call whose name it does not know."""
+    which implies it), plus screenshot only when screen capture is enabled
+    (--allow-screenshot, or --agentic, which implies it) AND the platform has a
+    capture backend. A disabled tool is left out of the request entirely, so the
+    model is never offered an execution or observation channel it cannot use; the
+    dispatch allowlist below still refuses any call whose name it does not know."""
     base = list(TOOLS)
     if commands:
         base.append(COMMAND_TOOL)
+    if screenshot:
+        base.append(SCREENSHOT_TOOL)
     return base
 
 
@@ -225,4 +266,6 @@ def run_tool(workspace: Workspace, name: str, tool_input: dict) -> str | list:
         return workspace.append_file(tool_input.get("path"), tool_input.get("content"))
     if name == "run_command":
         return workspace.run_command(tool_input.get("command"), tool_input.get("timeout_seconds", 0))
+    if name == "screenshot":
+        return workspace.screenshot(tool_input.get("window"), tool_input.get("wait_seconds", 0))
     raise ToolError(f"unknown tool: {name}")

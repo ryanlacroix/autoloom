@@ -151,6 +151,40 @@ class ProtectedDirTest(WorkspaceTest):
             self.ws.write_file("Config/new.txt", "x\n")
 
 
+class ShotsDirTest(WorkspaceTest):
+    """The screenshots directory (core/screen.py's output, passed to the
+    Workspace by loom.py as protected exactly like config/): the model can
+    never read a shot or plant one, even when this repo is the workspace.
+    Protection is by path, and resolve() succeeds for the shots directory
+    before it exists, so this holds before the first capture too."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.root / ".loom-temp" / "shots").mkdir(parents=True)
+        (self.root / ".loom-temp" / "shots" / "shot-0001.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (self.root / "a.txt").write_text("plain\n")
+        self.ws = make_workspace(self.root, protected_dirs=(self.root / ".loom-temp" / "shots",))
+
+    def test_shots_cannot_be_read_written_or_listed(self) -> None:
+        with self.assertRaises(ToolError) as cm:
+            self.ws.read_file(".loom-temp/shots/shot-0001.png")
+        self.assertIn("protected directory", str(cm.exception))
+        with self.assertRaises(ToolError):
+            self.ws.write_file(".loom-temp/shots/shot-0002.png", "x")
+        with self.assertRaises(ToolError):
+            self.ws.list_directory(".loom-temp/shots")
+
+    def test_the_shots_subdirectory_is_hidden_from_listings(self) -> None:
+        # .loom-temp itself is not protected, but its protected shots/ member
+        # is invisible inside the listing, the same way it never reaches search.
+        self.assertEqual(self.ws.list_directory("."), ".loom-temp/")
+        self.assertEqual(self.ws.list_directory(".loom-temp"), "(empty directory)")
+
+    def test_the_shots_directory_is_never_searched(self) -> None:
+        self.assertEqual(self.ws.search("PNG"), "(no matches)")
+        self.assertEqual(self.ws.search("plain", path="."), "a.txt:1: plain")
+
+
 class ListDirectoryTest(WorkspaceTest):
     def test_directories_first_then_files(self) -> None:
         (self.root / "zdir").mkdir()

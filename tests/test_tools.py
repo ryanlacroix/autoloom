@@ -3,8 +3,9 @@
 run_tool hands the model's input to the workspace untouched: coercing there
 (bool("false") is True) would silently flip a tool's meaning, so the workspace
 stays the one place that validates, and only the listed tools dispatch at all —
-the six base tools always, and run_command only once the workspace was wired
-with a runner, which is the disabled/enabled gate the tool list mirrors.
+the six base tools always, run_command only once the workspace was wired
+with a runner, and screenshot only once it was wired with a capture — which
+are the disabled/enabled gates the tool list mirrors.
 """
 
 import unittest
@@ -12,7 +13,7 @@ import unittest
 from core.tools import TOOLS, all_tools, run_tool
 from core.workspace import ToolError
 
-from tests.util import WorkspaceTest, make_command_workspace
+from tests.util import WorkspaceTest, make_command_workspace, make_screen_workspace
 
 
 class RunToolTest(WorkspaceTest):
@@ -37,6 +38,20 @@ class RunToolTest(WorkspaceTest):
             run_tool(ws, "run_command", {"command": "cat .git/config"})
         self.assertIn("command refused", str(cm.exception))
 
+    def test_screenshot_refuses_without_a_capturer(self) -> None:
+        # make_workspace wires no screen runner: without capture enabled there
+        # is no window-watching channel at all, whatever a stray call asks for.
+        with self.assertRaises(ToolError) as cm:
+            run_tool(self.ws, "screenshot", {})
+        self.assertIn("screen capture is not enabled", str(cm.exception))
+
+    def test_screenshot_dispatches_through_a_workspace_with_a_capturer(self) -> None:
+        ws = make_screen_workspace(self.root)
+        result = run_tool(ws, "screenshot", {"window": "App"})
+        # The real capture never runs in tests (the fake backend answers); the
+        # dispatch reached the runner and its result names the scope it asked.
+        self.assertTrue(result.startswith("window 'App' captured:"))
+
 
     def test_missing_arguments_are_validated_by_the_workspace(self) -> None:
         with self.assertRaises(ToolError) as cm:
@@ -59,7 +74,7 @@ class RunToolTest(WorkspaceTest):
 
 
 class ToolListTest(unittest.TestCase):
-    """all_tools: run_command is offered only when commands are enabled."""
+    """all_tools: run_command and screenshot are offered only when enabled."""
 
     def test_disabled_sessions_offer_no_run_command(self) -> None:
         self.assertEqual(all_tools(False), TOOLS)
@@ -71,6 +86,16 @@ class ToolListTest(unittest.TestCase):
         self.assertEqual(len(tools), len(TOOLS) + 1)
         self.assertEqual(tools[-1]["name"], "run_command")
         self.assertEqual(TOOLS, all_tools(False))  # the base list is never mutated
+
+    def test_screenshot_appends_only_when_enabled(self) -> None:
+        names = lambda tools: [tool["name"] for tool in tools]
+        self.assertNotIn("screenshot", names(all_tools(False)))
+        self.assertNotIn("screenshot", names(all_tools(True)))  # commands on does not imply capture
+        # Capture without commands: a session can watch the screen without
+        # running anything (the user launches the program, the model looks).
+        self.assertEqual(names(all_tools(False, screenshot=True))[-1], "screenshot")
+        self.assertEqual(names(all_tools(True, screenshot=True))[-2:], ["run_command", "screenshot"])
+        self.assertEqual(TOOLS, all_tools(False))  # the base list is still never mutated
 
 
 if __name__ == "__main__":

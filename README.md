@@ -2,12 +2,15 @@
 
 A minimal coding harness for Ollama Cloud models — or any Anthropic-compatible
 `/v1/messages` endpoint via `--api-config` — written with only the Python
-standard library. It is loom's locked-down harness by default, plus two
+standard library. It is loom's locked-down harness by default, plus three
 autoloom deviations: `--agentic`, which turns the approval flow over to the
 harness and resumes cut-off replies automatically so the model can work
-unattended, and `--allow-commands`, which lets the model run shell commands in
+unattended, `--allow-commands`, which lets the model run shell commands in
 its workspace — implied by `--agentic`, since an unattended run needs to test
-its own work and iterate. In agentic mode the model is told, and the runner
+its own work and iterate — and `--allow-screenshot`, which lets the model
+capture the screen (or one window) and see it, implied by `--agentic` too,
+since an unattended run may need to watch the visual output of what it
+launched. In agentic mode the model is told, and the runner
 enforces, that git work happens on its own branches and never on main: commits
 made on main and pushes to main are refused.
 
@@ -16,11 +19,20 @@ edit_file, append_file), all confined to one workspace directory, and — only
 when `--allow-commands` or `--agentic` is passed — one execution tool
 (`run_command`), which runs shell commands inside that same directory so the
 model can run the project's own tests or build and iterate on what fails.
+A second opt-in channel in the same shape — `--allow-screenshot`, also implied
+by `--agentic`, and only when the platform has a capture backend — is one
+visualization tool (`screenshot`): it captures the screen (or one window, on
+Windows) and shows the model a downsampled character map of it, so the model
+can watch the visual output of a program that has a window; the
+full-resolution PNG is saved to the harness's own `.loom-temp/shots/`, outside
+the workspace, for the user, since the model cannot read binary files.
 Everything else stays shut: no tool reaches outside the workspace, and no other
-execution channel exists (subprocesses start only in `core/commands.py`, plus
-the /paste editor launcher). Every write shows the user a diff first, and every
-command run is confirmed the same way with the command text itself — except in
-agentic mode (`--agentic`), where the harness approves both itself. Slash
+execution channel exists (subprocesses start only in `core/commands.py`, the
+non-Windows capture backends of `core/screen.py`, and the /paste editor
+launcher). Every write shows the user a diff first, and every command run and
+screen capture is confirmed the same way with the command text or the capture
+scope in place of the diff — except in
+agentic mode (`--agentic`), where the harness approves all of them itself. Slash
 commands add a read-only side question (`/talk`), a
 plan-then-approve flow (`/plan` → `/ok`), model switching (`/model`),
 conversation compaction (`/compact`), pasting via your editor (`/paste`),
@@ -32,7 +44,8 @@ resuming a saved plan (`/continue-plan`), and thinking toggles.
     python loom.py <dir> --talk            # read-only: nothing can be changed
     python loom.py <dir> --yes             # auto-approve writes (no diff review)
     python loom.py <dir> --allow-commands  # the model can run shell commands (each run asks)
-    python loom.py <dir> --agentic         # agentic mode: auto-approved writes and commands, unattended; replies self-resume
+    python loom.py <dir> --allow-screenshot  # the model can capture the screen or one window (each capture asks)
+    python loom.py <dir> --agentic         # agentic mode: auto-approved writes, commands and captures, unattended; replies self-resume
     python loom.py <dir> --drive 30        # continue the saved plan turn by turn until DONE (implies --agentic)
     python -m unittest discover -v         # run the test suite
 
@@ -114,10 +127,12 @@ and its state lives in files, not in the conversation:
       prompts.py       every fixed text sent to the model (built by system_prompt()
                        from the run's flags; system prompt, mode notes)
       session.py       the loop's state: plan mode, pending paste, plan saving
-      tools.py         the tool schemas (all_tools(commands)), the dispatch allowlist
+      tools.py         the tool schemas (all_tools(commands, screenshot)), the dispatch allowlist
       commands.py      the shell-command runner: the one subprocess-using module
+      screen.py        the screen-capture runner: the luminance map, the PNG codec, the
+                       per-platform backends (the only other subprocess users, non-Windows only)
       workspace.py     the sandbox and the file tools; takes an injected approver
-                       and, when commands are enabled, the command runner
+                       and, when enabled, the command runner and the screen runner
       redact.py        the redaction filter and its config loader
     api/
       http_client.py   shared HTTP plumbing: errors, retries, the streaming POST
@@ -196,6 +211,25 @@ loom.py is the only module that ties them together.
   Like the rest, it is best effort — git driven from `python -c` or through
   an alias escapes it; the machine, and in the target deployment the VM's
   limits, provide the isolation.
+- Screen capture is the observation channel next to that execution channel,
+  enabled the same way (`--allow-screenshot`, or `--agentic`, which implies
+  it, and only once the platform has a backend — without one the tool is not
+  offered and the flag is a reported no-op): `screenshot` delegates to the
+  injected runner (`core/screen.py`), which caps the wait (30 s) and the
+  capture (10 s per tool, a 40 M-pixel frame cap), confirms through the same
+  approver with the capture scope in place of a diff, saves the numbered PNG
+  to the harness's own `.loom-temp/shots/` — protected by path like `config/`,
+  so the model can neither read a shot nor plant one — and returns a
+  downsampled luminance map (≤ 100x36 cells ≈ 3.7 KB of text, so the result is
+  bounded whatever the display's resolution). The map bypasses the text
+  redaction filter — pixels cannot be redacted, and a capture sees every
+  window on the display, not only this project's — which is why capture is
+  offered deliberately: window-scoped capture on Windows, the approval prompt
+  names its scope, and the target deployment's display is the VM's. On
+  Windows the capture is ctypes + GDI alone (no subprocess); on macOS and
+  Linux it is a fixed-argv system tool (`screencapture`; `grim`,
+  ImageMagick's `import`, `gnome-screenshot`), and window scoping is refused
+  on those platforms for now rather than half-implemented.
 - Console output is sanitized (`style.sanitize`): control characters a
   terminal would act on are stripped from every model- or file-controlled
   string, and escape sequences are shown as their visible symbol (␛). Text
@@ -216,11 +250,14 @@ loom.py is the only module that ties them together.
 `python -m unittest discover -v` pins the sandbox invariants (containment,
 blocked and protected paths, case-insensitive refusal, redaction-before-
 truncation-and-match, line-number agreement, the read caps, encoding
-round-trips), the tool dispatch allowlist (including the commands
-enabled/disabled gate), the command runner (validation, the denial filter,
-the approval ask, the time and output caps, and the git guard's main-branch
-rules, with the real shell touched only by a handful of python one-liners and
-temp repositories), the long-task helpers (the resume message builder, the
+round-trips), the tool dispatch allowlist (including the commands and
+screenshot enabled/disabled gates), the command runner (validation, the
+denial filter, the approval ask, the time and output caps, and the git
+guard's main-branch rules, with the real shell touched only by a handful of
+python one-liners and temp repositories), the screen runner (the PNG codec,
+the luminance map's fit and caps, and the approval ask, wait bound and shot
+numbering, all over fake capture backends — no test touches a real display),
+the long-task helpers (the resume message builder, the
 DONE stop word, and the drive loop over a fake client), the redaction filter,
 the Ollama
 and Anthropic message translations (the Anthropic one with a fake SSE stream),

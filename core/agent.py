@@ -62,6 +62,7 @@ class Agent:
         agentic: bool = False,
         tools: list | None = None,
         commands_enabled: bool = False,
+        screenshot_enabled: bool = False,
     ):
         self.client = client
         self.workspace = workspace
@@ -95,14 +96,17 @@ class Agent:
         # MAX_AUTO_CONTINUES, instead of waiting for the user to type /continue.
         self.agentic = agentic
         # The tool definitions request_body() sends: the six base tools, plus
-        # run_command when the harness enabled command execution (loom.py
-        # passes all_tools(commands_enabled)). The model is never offered a
-        # tool the session cannot run, and run_tool's allowlist refuses any
-        # name it does not know regardless.
+        # run_command and screenshot when the harness enabled them (loom.py
+        # passes all_tools(commands_enabled, screenshot=screenshot_enabled)).
+        # The model is never offered a tool the session cannot run, and
+        # run_tool's allowlist refuses any name it does not know regardless.
         self.tools = list(tools) if tools is not None else list(TOOLS)
         # Whether run_command exists in this session: the read-only and plan
         # notes name it when it does, so their wording describes the run.
         self.commands_enabled = commands_enabled
+        # Same for screenshot: whether the session offers it (loom.py's flag
+        # AND a platform backend), so the notes name it only when it exists.
+        self.screenshot_enabled = screenshot_enabled
 
     def set_model(self, model: str) -> None:
         """Switch the model used for later messages (/model, like --model at startup).
@@ -140,13 +144,13 @@ class Agent:
         if self.redactor:
             user_text = self.redactor.redact(user_text)
         if plan == "start":
-            user_text = plan_note(self.commands_enabled) + user_text
+            user_text = plan_note(self.commands_enabled, self.screenshot_enabled) + user_text
         elif plan == "update":
-            user_text = plan_feedback_note(self.commands_enabled) + user_text
+            user_text = plan_feedback_note(self.commands_enabled, self.screenshot_enabled) + user_text
         elif plan == "approved":
             user_text = PLAN_APPROVED_NOTE + user_text
         elif read_only:
-            user_text = read_only_note(self.commands_enabled) + user_text
+            user_text = read_only_note(self.commands_enabled, self.screenshot_enabled) + user_text
         try:
             self.run_turn(user_text, turn_usage)
         finally:
@@ -347,6 +351,9 @@ class Agent:
                 shown = tool_input.get("command", "")
                 if isinstance(shown, str) and len(shown) > 200:
                     shown = shown[:200] + "..."
+            elif name == "screenshot":
+                # The capture scope is the interesting part; the wait is noise.
+                shown = tool_input.get("window") or "(whole screen)"
             else:
                 shown = tool_input.get("path", "")
             # The echo line is printed before the tools validate anything, and
@@ -360,6 +367,8 @@ class Agent:
                     raise ToolError("writes are disabled: this message is read-only (sent with /talk or /plan)")
                 if self.read_only and name == "run_command":
                     raise ToolError("commands are disabled: this message is read-only (sent with /talk or /plan)")
+                if self.read_only and name == "screenshot":
+                    raise ToolError("screen capture is disabled: this message is read-only (sent with /talk or /plan)")
                 result = run_tool(self.workspace, name, tool_input)
                 if self.redactor:
                     result = self.redactor.redact_content(result)

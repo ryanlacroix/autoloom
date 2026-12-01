@@ -33,6 +33,16 @@ by finding what starts subprocesses" keeps working; the only other subprocess in
 the codebase is the /paste editor launcher, started by the harness alone and
 never given model-supplied input.
 
+The second deviation, the same shape: screenshot captures the screen (or one
+window, on Windows) and shows the model a coarse luminance map of it, so it can
+watch the visual output of a program it launched. --allow-screenshot enables
+it; --agentic implies it and auto-approves captures. The capture code lives in
+core/screen.py (whose non-Windows backends are further fixed-argv subprocesses);
+the full-resolution PNGs it saves land in .loom-temp/shots/, outside the
+workspace — for the user; the map the model gets is text, so it flows through
+redaction and caps like every other tool result, but the pixels themselves
+bypass text redaction.
+
 The model can still only list, read and write files inside the workspace; any
 path that resolves outside it (via "..", absolute paths, or symlinks) is
 rejected. The .git directory is off limits too — its config and hooks are a
@@ -86,6 +96,7 @@ from ui import splash, style
 from core.agent import Agent
 from core.commands import MAIN_BRANCHES, CommandRunner
 from core.prompts import CONTINUE_MESSAGE, DRIVE_DONE_WORD, DRIVE_NOTE, continue_plan_note, system_prompt
+from core.screen import SHOTS_DIR, ScreenRunner, screen_backend
 from core.session import PASTE_FILE, PLAN_FILE, TEMP_DIR, Session, Submit
 from api.anthropic_client import AnthropicClient, load_endpoint_config
 from api.http_client import APIConnectionError, APIError
@@ -660,6 +671,15 @@ def main() -> None:
         "like a write (--agentic implies this flag and auto-approves the runs)",
     )
     parser.add_argument(
+        "--allow-screenshot",
+        action="store_true",
+        help="let the model capture the screen (or one window, on Windows) and see it as a "
+        "downsampled luminance map, so it can watch the visual output of a program it launched: "
+        "each capture is confirmed like a command run, and pixels bypass text redaction — whatever "
+        "is on the display joins the conversation (--agentic implies this flag and auto-approves; "
+        "with no capture backend on this platform the tool is not offered)",
+    )
+    parser.add_argument(
         "--main-branch",
         default=None,
         help="the branch name(s) the git guard keeps from moving — the model may work on "
@@ -815,6 +835,14 @@ def main() -> None:
     # The commands switch /continue-plan's note mentions git on: stashed here
     # so the command handlers (which get args) see the same switch main used.
     args.commands_enabled = commands_enabled
+    # Screen capture: --agentic implies it (an unattended run may need to watch
+    # the visual output of what it launches), --allow-screenshot opts in on its
+    # own. The platform decides whether a backend exists: without one the
+    # screenshot tool is not offered at all and the flag is a no-op, reported
+    # at startup — the same gate shape as the commands switch above.
+    screenshot_requested = args.agentic or args.allow_screenshot
+    capture_backend = screen_backend()
+    screenshot_enabled = screenshot_requested and capture_backend is not None
     # The branches the git guard protects: default main and master, or the
     # names the user gave (--main-branch), so a repo whose integration branch
     # is named otherwise is guarded the same way. Names are freed of
@@ -855,8 +883,11 @@ def main() -> None:
         # config/ holds the API keys and the redaction list, so it is refused
         # outright — not listed, not readable, not writable, not searchable —
         # wherever it sits relative to the workspace: by path, not by name, so
-        # a project's own "config" directory stays reachable.
-        protected_dirs=(CONFIG_DIR,),
+        # a project's own "config" directory stays reachable. The screenshots
+        # directory is protected the same way (by path, so the model can never
+        # read or plant a PNG even when this repo is the workspace): its files
+        # are the capture pipeline's own state, not project material.
+        protected_dirs=(CONFIG_DIR, TEMP_DIR / SHOTS_DIR),
         exec_risk_names=exec_risk_names,
         # The shell-command runner (core/commands.py): present only when
         # command execution is enabled, so absence is the gate run_command
@@ -864,6 +895,11 @@ def main() -> None:
         # protected branch names; execution, time and output caps live in it,
         # approval still lives here.
         commands=CommandRunner(root, main_branches=main_branches) if commands_enabled else None,
+        # The screen-capture runner (core/screen.py): the same gate, present
+        # only when capture is enabled and a backend exists. The runner holds
+        # the shots directory and the numbering; the capture lives in it, the
+        # approval still lives here.
+        screen=ScreenRunner(TEMP_DIR / SHOTS_DIR, capture_backend) if screenshot_enabled else None,
     )
     # The client talks to whichever API was chosen: Ollama Cloud by default, or
     # the --api-config endpoint. Each provider's config file holds its key, and
@@ -880,14 +916,17 @@ def main() -> None:
         # The system prompt is assembled for the run's shape: commands on adds
         # the run_command bullet and its rules, agentic swaps the approval
         # rule. A run without either flag sends exactly what loom sent.
-        system_prompt=system_prompt(agentic=args.agentic, commands=commands_enabled),
-        # The tool definitions follow the same switch: run_command is offered
-        # only when the session can actually run it.
-        tools=all_tools(commands_enabled),
+        system_prompt=system_prompt(
+            agentic=args.agentic, commands=commands_enabled, screenshot=screenshot_enabled
+        ),
+        # The tool definitions follow the same switches: run_command and
+        # screenshot are offered only when the session can actually use them.
+        tools=all_tools(commands_enabled, screenshot=screenshot_enabled),
         # ...and --agentic turns on run_turn's automatic /continue for
         # cut-off replies.
         agentic=args.agentic,
         commands_enabled=commands_enabled,
+        screenshot_enabled=screenshot_enabled,
     )
 
     splash.print_splash()
@@ -919,8 +958,31 @@ def main() -> None:
             print(style.warning("Command execution is enabled: every shell run asks, like a write."))
     else:
         print(style.dim("The model can read and write files here only. No commands can be run, and .git is protected."))
+    if screenshot_requested and not screenshot_enabled:
+        print(
+            style.warning(
+                "Screen capture was requested, but this platform offers no capture backend "
+                "(screencapture on macOS; grim, ImageMagick's import or gnome-screenshot on Linux); "
+                "the screenshot tool was not offered."
+            )
+        )
+    elif screenshot_enabled:
+        if args.yes or args.agentic:
+            print(
+                style.warning(
+                    "Screen capture is enabled: captures are auto-approved, and the map of the display "
+                    "bypasses text redaction — whatever is on the screen joins the conversation."
+                )
+            )
+        else:
+            print(
+                style.warning(
+                    "Screen capture is enabled: every capture asks, like a command run — and the map of "
+                    "the display bypasses text redaction, whatever is on the screen."
+                )
+            )
     if args.agentic:
-        print(style.warning("Agentic mode: writes and command runs are auto-approved; cut-off replies continue on their own; git work goes on the model's own branches — main is protected."))
+        print(style.warning("Agentic mode: writes, command runs and screen captures are auto-approved; cut-off replies continue on their own; git work goes on the model's own branches — main is protected."))
     if drive_turns is not None:
         print(
             style.warning(
@@ -930,7 +992,13 @@ def main() -> None:
             )
         )
     if args.talk:
-        print(style.warning("Read-only mode: every message behaves like /talk; no files can be changed, and no commands can run."))
+        extra = "; no screens can be captured" if screenshot_enabled else ""
+        print(
+            style.warning(
+                f"Read-only mode: every message behaves like /talk; no files can be changed, and no "
+                f"commands can run{extra}."
+            )
+        )
     else:
         print(style.dim("Start a message with /talk to ask, or /plan to get a plan to approve, without any files being changed."))
     print(style.dim("Type /help to list commands, /reset to clear the conversation, /exit to quit."))

@@ -12,7 +12,7 @@ from core.prompts import COMPACT_NOTE, COMPACT_SUMMARY_NOTE, SYSTEM_PROMPT
 from core.redact import Redactor
 from core.tools import TOOLS, all_tools
 
-from tests.util import WorkspaceTest, make_command_workspace
+from tests.util import WorkspaceTest, make_command_workspace, make_screen_workspace
 
 
 class FakeClient:
@@ -171,6 +171,35 @@ class AgentTurnTest(WorkspaceTest):
         self.assertIn("commands are disabled", results[0]["content"])
         self.assertNotIn("is_error", results[1])  # the read-only tools still ran
 
+    def test_read_only_messages_refuse_screenshot(self) -> None:
+        # With capture enabled the tool is offered, so read-only messages must
+        # refuse it at dispatch too, like the write tools and run_command.
+        agent = Agent(
+            FakeClient(
+                [
+                    {
+                        "content": [
+                            {"type": "tool_use", "id": "t1", "name": "screenshot", "input": {"window": "App"}},
+                            {"type": "tool_use", "id": "t2", "name": "list_directory", "input": {"path": "."}},
+                        ],
+                        "stop_reason": "tool_use",
+                    },
+                    {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"},
+                ]
+            ),
+            make_screen_workspace(self.root),
+            model="m",
+            tools=all_tools(False, screenshot=True),
+            screenshot_enabled=True,
+        )
+        agent.send("look at the window", read_only=True)
+        self.assertTrue(agent.messages[0]["content"].startswith("[Read-only message:"))
+        self.assertIn("screenshot", agent.messages[0]["content"])
+        results = agent.messages[2]["content"]
+        self.assertTrue(results[0]["is_error"])
+        self.assertIn("screen capture is disabled", results[0]["content"])
+        self.assertNotIn("is_error", results[1])  # the read-only tools still ran
+
     def test_plan_notes_are_prepended_by_mode(self) -> None:
         for plan, prefix in (
             ("start", "[Plan request:"),
@@ -232,9 +261,9 @@ class AgentTurnTest(WorkspaceTest):
         self.assertIs(body["messages"], agent.messages)
 
     def test_request_body_carries_the_session_tool_list(self) -> None:
-        # loom.py passes all_tools(commands_enabled): run_command joins the
-        # request only when the session can actually run it, and the default
-        # (no argument) is the base tool list, content-equal to TOOLS.
+        # loom.py passes all_tools(commands_enabled, screenshot=...): run_command
+        # joins the request only when the session can actually run it, and the
+        # default (no argument) is the base tool list, content-equal to TOOLS.
         agent = self.make_agent([], tools=all_tools(True))
         self.assertEqual(agent.request_body()["tools"][-1]["name"], "run_command")
         self.assertEqual(self.make_agent([]).request_body()["tools"], TOOLS)

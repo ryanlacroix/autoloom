@@ -1,0 +1,282 @@
+"""Tests for core.screen: the PNG codec, the luminance map, and the capture runner.
+
+The runner is tested entirely on fake backends (tests/util.fake_capture): no test
+touches a real display or starts a capture tool. The codec and the map are pure
+functions, so they are pinned directly — the PNG round trip, the row filters the
+system capture tools may produce, the refusal of formats outside that, the grid's
+fit into its caps, and the runner's approval ask, validation, wait, shot
+numbering and its absence-of-backend gate.
+"""
+
+import io
+import struct
+import unittest
+import zlib
+from contextlib import redirect_stdout
+from tempfile import TemporaryDirectory
+
+import tests.util  # noqa: F401  turns colors off, so printed text is plain
+
+from core.screen import (
+    MAX_FRAME_PIXELS,
+    MAX_GRID_COLS,
+    MAX_GRID_ROWS,
+    MAX_WAIT_SECONDS,
+    MAX_WINDOW_CHARS,
+    LUMA_RAMP,
+    decode_png,
+    encode_png,
+    render_grid,
+)
+from core.workspace import ToolError
+
+from tests.util import fake_capture, gray_frame, make_screen_runner, recording_approver
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def hand_png(width, height, depth, color_type, interlace, raw):
+    """A hand-built PNG with the pieces the tests craft (the real encoder only
+    writes 8-bit RGB non-interlaced; the decoder must take what system tools emit
+    and refuse the rest, and these tests cover both directions)."""
+    def chunk(tag, payload):
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, depth, color_type, 0, 0, interlace)
+    return _PNG_MAGIC + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+class PngCodecTest(unittest.TestCase):
+    def test_encode_then_decode_round_trips(self) -> None:
+        # Every byte distinct, so a channel mix-up (BGR/RGBA) cannot hide.
+        rgb = bytearray()
+        for i in range(6):  # 3x2 pixels
+            rgb += bytes((i % 256, (i * 3) % 256, (i * 7) % 256))
+        self.assertEqual(decode_png(encode_png(3, 2, bytes(rgb))), (3, 2, bytes(rgb)))
+
+    def test_gray_png_decodes(self) -> None:
+        # A capture tool may emit gray: one channel, tripled into RGB.
+        rows = b"\x00" + bytes((10, 200))
+        self.assertEqual(decode_png(hand_png(2, 1, 8, 0, 0, rows)), (2, 1, bytes((10, 10, 10, 200, 200, 200))))
+
+    def test_rgba_png_drops_the_alpha(self) -> None:
+        rows = b"\x00" + bytes((1, 2, 3, 255, 4, 5, 6, 0))
+        self.assertEqual(decode_png(hand_png(2, 1, 8, 6, 0, rows)), (2, 1, bytes((1, 2, 3, 4, 5, 6))))
+
+    def test_up_and_sub_filters_decode(self) -> None:
+        # Row 1 uses filter 2 (Up) against row 0; row 0 plain. Row 2 uses Sub,
+        # whose left neighbour is its own recovered pixel: deltas (0,0,5,5,10,10)
+        # recover (0,0,5, 5,10,15) — the chain shows in the last byte (5+10).
+        row0 = bytes((10, 20, 30, 40, 50, 60))
+        self.assertEqual(
+            decode_png(
+                hand_png(2, 3, 8, 2, 0, b"\x00" + row0 + b"\x02" + bytes((5, 5, 5, 5, 5, 5)) + b"\x01" + bytes((0, 0, 5, 5, 10, 10)))
+            ),
+            (2, 3, row0 + bytes((15, 25, 35, 45, 55, 65)) + bytes((0, 0, 5, 5, 10, 15))),
+        )
+
+    def test_paeth_filter_decodes(self) -> None:
+        # One 2x2 RGB image, row 1 filter 4 (Paeth): the predictor is computed
+        # per channel, so pin one full row against a hand computation.
+        row0 = bytes((10, 10, 10, 40, 40, 40))
+        deltas = bytes((0, 0, 0, 0, 0, 0))  # every prediction holds, row 1 == row 0
+        # Paeth for each channel: a=0 (first), b=up, c=0 -> predictor = b.
+        self.assertEqual(
+            decode_png(hand_png(2, 2, 8, 2, 0, b"\x00" + row0 + b"\x04" + deltas)),
+            (2, 2, row0 + row0),
+        )
+
+    def test_unsupported_pngs_are_refused(self) -> None:
+        good_rows = b"\x00" + bytes((1, 2, 3))
+        with self.assertRaises(ValueError):
+            decode_png(hand_png(1, 1, 16, 2, 0, good_rows))  # depth 16
+        with self.assertRaises(ValueError):
+            decode_png(hand_png(1, 1, 8, 2, 1, good_rows))  # Adam7 interlace
+        with self.assertRaises(ValueError):
+            decode_png(hand_png(1, 1, 8, 3, 0, good_rows))  # palette indexes
+        with self.assertRaises(ValueError):
+            decode_png(b"not a png at all")
+        with self.assertRaises(ValueError):  # truncated after the header
+            decode_png(_PNG_MAGIC + struct.pack(">I", 0) + b"IENDx")
+
+    def test_oversized_png_refused_before_decompression(self) -> None:
+        # The pixel-cap check must fire on the header's word, not after
+        # inflating whatever the header claims: a huge ihdr with no idat.
+        with self.assertRaises(ValueError) as cm:
+            decode_png(hand_png(200_000_000, 1, 8, 2, 0, b""))
+        self.assertIn("pixel cap", str(cm.exception))
+        self.assertEqual(MAX_FRAME_PIXELS, 40_000_000)  # the cap the note names
+
+
+class GridTest(unittest.TestCase):
+    def test_black_is_dark_and_white_is_light(self) -> None:
+        cols, rows, text = render_grid(gray_frame(200, 100, 0))
+        self.assertEqual(rows * cols, len(text.replace("\n", "")))
+        for line in text.split("\n"):
+            self.assertEqual(line, " ")
+        cols, rows, text = render_grid(gray_frame(200, 100, 255))
+        for line in text.split("\n"):
+            self.assertEqual(line, LUMA_RAMP[-1] * cols)
+
+    def test_midtone_lands_mid_ramp(self) -> None:
+        # Rec. 709 luminance of a gray pixel is its value: 128 of 255 lands
+        # on ramp index 128*9//255 = 4.
+        cols, _, text = render_grid(gray_frame(20, 10, 128))
+        for line in text.split("\n"):
+            self.assertEqual(line, LUMA_RAMP[4] * cols)
+
+    def test_fit_keeps_the_shape(self) -> None:
+        # A 16:9 desktop fills the columns and rows out at the halved vertical
+        # scale; a portrait frame rows out first; a small frame is never upsampled.
+        self.assertEqual(render_grid((1920, 1080, bytes(1920 * 1080 * 3)))[:2], (100, 28))
+        self.assertEqual(render_grid((800, 1200, bytes(800 * 1200 * 3)))[:2], (48, 36))
+        self.assertEqual(render_grid((50, 20, bytes(50 * 20 * 3)))[:2], (50, 10))
+        self.assertLessEqual(
+            render_grid((1920, 1080, bytes(1920 * 1080 * 3)))[2].count("\n") + 1, MAX_GRID_ROWS
+        )
+        self.assertLessEqual(len(render_grid((1920, 1080, bytes(1920 * 1080 * 3)))[2].split("\n")[0]), MAX_GRID_COLS)
+
+    def test_every_line_is_the_full_width(self) -> None:
+        cols, rows, text = render_grid(gray_frame(133, 71, 64))
+        lines = text.split("\n")
+        self.assertEqual(len(lines), rows)
+        for line in lines:
+            self.assertEqual(len(line), cols)
+
+    def test_broken_frames_are_refused(self) -> None:
+        with self.assertRaises(ToolError):
+            render_grid((0, 10, b""))
+        with self.assertRaises(ToolError):
+            render_grid((10, 10, b""))  # data too short for the dimensions
+
+
+class ScreenRunnerTest(unittest.TestCase):
+    """The runner over fake backends: approval, validation, wait, save, gate."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = self._tmp.name
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_shot(self, **kwargs):
+        """A shot run over the helpers' fake backend, with stdout captured."""
+        runner = make_screen_runner(self.root, **kwargs)
+        approver = recording_approver(True)
+        with redirect_stdout(io.StringIO()) as out:
+            result = runner.run(kwargs.get("window"), kwargs.get("wait", 0), approver)
+        return result, out.getvalue(), runner
+
+    def test_a_declined_capture_starts_nothing(self) -> None:
+        calls = recording_approver(False)
+        capture = fake_capture()
+        runner = make_screen_runner(self.root, capture=capture)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ToolError) as cm:
+                runner.run(None, 0, calls)
+        self.assertIn("the user declined this capture", str(cm.exception))
+        self.assertEqual(capture.recorded, [])  # never reached the backend
+        self.assertEqual(list((self.root / ".shots").glob("shot-*.png")), [])
+
+    def test_the_ask_message_pinned(self) -> None:
+        calls = recording_approver(True)
+        runner = make_screen_runner(self.root, sleep=lambda _s: None)  # no real wait here
+        with redirect_stdout(io.StringIO()):
+            runner.run("My App", 2, calls)
+        message, diff_lines, risk_note, ask = calls.calls[0]
+        self.assertEqual(message, "Model wants to capture the screen (window 'My App', after waiting 2s)")
+        self.assertEqual(diff_lines, ())  # a capture prompt shows no diff
+        self.assertIsNone(risk_note)
+        self.assertEqual(ask, "Capture this screen? [Y/n] ")
+
+    def test_result_names_scope_dimensions_and_saved_shot(self) -> None:
+        result, _, _ = self.run_shot()
+        self.assertTrue(result.startswith("the whole screen captured: 100x50 pixels."))
+        self.assertIn(".loom-temp/shots/shot-0001.png", result)
+        self.assertIn("luminance map", result)
+        self.assertIn(LUMA_RAMP, result)  # the ramp is named for the model
+        # The grid itself: 100x50 gray lands at 100x25, all mid-ramp '='.
+        grid = result.split("\n")[2:]
+        self.assertEqual(len(grid), 25)
+        for line in grid:
+            self.assertEqual(len(line), 100)
+            self.assertEqual(set(line), {"="})
+
+    def test_window_result_names_the_window(self) -> None:
+        result, _, _ = self.run_shot(window="My App")
+        self.assertTrue(result.startswith("window 'My App' captured:"))
+
+    def test_the_png_is_saved_and_numbered(self) -> None:
+        self.run_shot()
+        self.run_shot()
+        first, second = sorted((self.root / ".shots").glob("shot-*.png"))
+        self.assertEqual(first.name, "shot-0001.png")
+        self.assertEqual(second.name, "shot-0002.png")
+        self.assertTrue(first.read_bytes().startswith(_PNG_MAGIC))
+
+    def test_numbering_continues_from_existing_shots(self) -> None:
+        shots = self.root / ".shots"
+        shots.mkdir(parents=True)
+        (shots / "shot-0005.png").write_bytes(b"an older session's PNG")
+        self.run_shot()
+        self.assertTrue((shots / "shot-0006.png").exists())
+        self.assertEqual((shots / "shot-0005.png").read_bytes(), b"an older session's PNG")
+
+    def test_the_wait_sleeps_when_positive(self) -> None:
+        slept: list = []
+        runner = make_screen_runner(self.root, sleep=slept.append)
+        with redirect_stdout(io.StringIO()):
+            result = runner.run(None, 3, recording_approver(True))
+        self.assertEqual(slept, [3])
+        self.assertTrue(result.startswith("the whole screen captured:"))
+
+    def test_the_wait_is_validated_before_the_ask(self) -> None:
+        runner = make_screen_runner(self.root)
+        calls = recording_approver(False)
+        for bad in ("3", True, -1, MAX_WAIT_SECONDS + 1):
+            with self.subTest(bad=bad):
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ToolError):
+                        runner.run(None, bad, calls)
+        # Nothing was approved: validation precedes the ask entirely.
+        self.assertEqual(calls.calls, [])
+        # The cap itself is allowed (slept through the injected no-op sleep).
+        runner2 = make_screen_runner(self.root, sleep=lambda _s: None)
+        with redirect_stdout(io.StringIO()):
+            runner2.run(None, MAX_WAIT_SECONDS, recording_approver(True))
+        self.assertEqual(len(list((self.root / ".shots").glob("shot-*.png"))), 1)
+
+    def test_the_window_title_is_validated_before_the_ask(self) -> None:
+        runner = make_screen_runner(self.root)
+        calls = recording_approver(False)
+        for bad in ("", "   ", 3, None if False else "x" * (MAX_WINDOW_CHARS + 1)):
+            with self.subTest(name=repr(bad)[:20]):
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ToolError):
+                        runner.run(bad, 0, calls)
+        self.assertEqual(calls.calls, [])
+
+    def test_a_backend_failure_is_a_failed_result(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ToolError) as cm:
+                make_screen_runner(self.root, fail="the compositor refused").run(None, 0, recording_approver(True))
+        self.assertIn("the compositor refused", str(cm.exception))
+        self.assertEqual(list((self.root / ".shots").glob("shot-*.png")), [])
+
+    def test_no_backend_refuses(self) -> None:
+        runner = make_screen_runner(self.root, capture=None)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ToolError) as cm:
+                runner.run(None, 0, recording_approver(True))
+        self.assertIn("no backend", str(cm.exception))
+        self.assertNotIn("declined", str(cm.exception))  # refused before the ask
+
+    def test_the_console_line_prints_the_real_path(self) -> None:
+        _, out, _ = self.run_shot()
+        self.assertIn("shot-0001.png", out)
+        self.assertIn(".shots", out)  # the injected directory, the real one
+
+
+if __name__ == "__main__":
+    unittest.main()

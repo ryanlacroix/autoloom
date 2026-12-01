@@ -119,6 +119,14 @@ _COMMAND_RULES_BULLET = (
     "itself, not the harness, is the sandbox."
 )
 
+_PROGRESS_MEMORY_RULE = (
+    "- Long tasks are remembered in files, not in this conversation: keep PROGRESS.md in the project "
+    "root — one bullet per completed milestone, each with its commit reference, plus what remains or "
+    "failed (and a ROADMAP.md ahead of it when the work spans phases). Update it after every "
+    "verified milestone and commit it with the work on the same branch; read it back before resuming "
+    "where a session left off."
+)
+
 # Spliced only into an agentic, commands-enabled prompt: the working contract
 # the model is told up front, before it ever touches git.
 _AGENTIC_GIT_RULE = (
@@ -166,21 +174,23 @@ def system_prompt(agentic: bool = False, commands: bool = False) -> str:
     """The system prompt one session sends, assembled from the pieces its flags
     select.
 
-    commands adds the run_command bullet, the statelessness rule, the verify
-    bullet and the commands-on opener, so the prompt describes a run that can
-    actually execute; agentic swaps only the approval rule for its automatic
-    counterpart, and an agentic commands run additionally carries the git rule
-    (own branches, never main), so an agentic prompt differs from the
-    interactive prompt of the same shape by those one or two lines. A run
-    without either flag gets exactly loom's prompt (SYSTEM_PROMPT below).
+    commands adds the run_command bullet, the statelessness rule, the long-task
+    memory rule, the verify bullet and the commands-on opener, so the prompt
+    describes a run that can actually execute; agentic swaps only the approval
+    rule for its automatic counterpart, and an agentic commands run
+    additionally carries the git rule (own branches, never main), so an agentic
+    prompt differs from the interactive prompt of the same shape by those one
+    or two lines. A run without either flag gets exactly loom's prompt
+    (SYSTEM_PROMPT below).
     """
-    tool_part = "\n".join(_TOOL_BULLETS + ([COMMAND_TOOL_BULLET] if commands else []))
+    tool_part = "\n".join(_TOOL_BULLETS + ((COMMAND_TOOL_BULLET,) if commands else ()))
     rules_part = "\n".join(
         _RULES_BULLETS
-        + ([_COMMAND_RULES_BULLET] if commands else [])
-        + ([_AGENTIC_GIT_RULE] if agentic and commands else [])
+        + ((_COMMAND_RULES_BULLET,) if commands else ())
+        + ((_PROGRESS_MEMORY_RULE,) if commands else ())
+        + ((_AGENTIC_GIT_RULE,) if agentic and commands else ())
     )
-    method_part = "\n".join(_METHOD_BULLETS + ([_COMMAND_METHOD_BULLET] if commands else []))
+    method_part = "\n".join(_METHOD_BULLETS + ((_COMMAND_METHOD_BULLET,) if commands else ()))
     reply_part = _REPLY_RULE_COMMANDS if commands else _REPLY_RULE_NO_COMMANDS
     return (
         (_OPENER_COMMANDS if commands else _OPENER_NO_COMMANDS)
@@ -262,6 +272,36 @@ def plan_feedback_note(commands: bool = False) -> str:
 PLAN_APPROVED_NOTE = (
     "[Plan approved: implement the plan above now, making the file changes it describes, "
     "one step at a time.]\n\n"
+)
+
+# Prepended to the message /continue-plan sends (and --drive submits): the
+# resume frame that has the model rebuild the task's state from its durable
+# files and branch before acting on the plan text loom quotes after the note.
+# The plan text is promised conditionally — a workspace with only a
+# PROGRESS.md and no saved plan file still gets an accurate frame.
+def continue_plan_note(commands: bool = False) -> str:
+    git_part = (
+        ", plus a fresh `git status` and `git log --oneline -20` on the branch you were working on"
+        if commands
+        else ""
+    )
+    return (
+        "[Continue plan: a previous session left this task here. Before acting, rebuild its state: "
+        "read PROGRESS.md (and ROADMAP.md, when one exists) in the project root" + git_part
+        + "]. The saved plan text is quoted below, when this message carries one. Then continue the "
+        "remaining work: verify it with the project's own tests, update PROGRESS.md as each "
+        "milestone completes, and commit verified work on your branch — main stays untouched.]"
+    )
+
+# Appended to the resume message by --drive only: how turn-by-turn driving
+# works, and the one word that ends the run (loom.py's reply_is_done watches
+# for exactly this word as the reply's last line).
+DRIVE_DONE_WORD = "DONE"
+DRIVE_NOTE = (
+    "\n\n[Drive mode: no one reads these replies between turns — decide and act, and never stop "
+    "to ask. Each turn carries the remaining work as far as it fits. When the whole plan is "
+    "complete, finish a last PROGRESS.md update plus its commit, then end the reply with the "
+    f"single word {DRIVE_DONE_WORD} as its last line.]"
 )
 
 # The fixed text /continue sends, telling the model to resume a reply cut off

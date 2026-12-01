@@ -12,8 +12,8 @@ enforces, that git work happens on its own branches and never on main: commits
 made on main and pushes to main are refused.
 
 The model gets six file tools (list_directory, read_file, search, write_file,
-edit_file, append_file), all confined to one workspace directory, and —
-only when `--allow-commands` or `--agentic` is passed — one execution tool
+edit_file, append_file), all confined to one workspace directory, and — only
+when `--allow-commands` or `--agentic` is passed — one execution tool
 (`run_command`), which runs shell commands inside that same directory so the
 model can run the project's own tests or build and iterate on what fails.
 Everything else stays shut: no tool reaches outside the workspace, and no other
@@ -23,8 +23,8 @@ command run is confirmed the same way with the command text itself — except in
 agentic mode (`--agentic`), where the harness approves both itself. Slash
 commands add a read-only side question (`/talk`), a
 plan-then-approve flow (`/plan` → `/ok`), model switching (`/model`),
-conversation compaction (`/compact`), pasting via your editor (`/paste`), and
-thinking toggles.
+conversation compaction (`/compact`), pasting via your editor (`/paste`),
+resuming a saved plan (`/continue-plan`), and thinking toggles.
 
 ## Quick start
 
@@ -33,6 +33,7 @@ thinking toggles.
     python loom.py <dir> --yes             # auto-approve writes (no diff review)
     python loom.py <dir> --allow-commands  # the model can run shell commands (each run asks)
     python loom.py <dir> --agentic         # agentic mode: auto-approved writes and commands, unattended; replies self-resume
+    python loom.py <dir> --drive 30        # continue the saved plan turn by turn until DONE (implies --agentic)
     python -m unittest discover -v         # run the test suite
 
 Every secret and the harness's own configuration live in `config/`, a directory
@@ -75,6 +76,33 @@ selects this endpoint — the file's presence alone does nothing. `FILE` points
 at a file kept elsewhere, and `--redact-file` overrides the redaction list's
 path the same way. Plans are saved to `.loom-temp/plan.md`; the /paste buffer is
 `.loom-temp/paste.txt`.
+
+## Long tasks
+
+Long work runs in successive plans (`/plan` → `/ok` → next planning round),
+and its state lives in files, not in the conversation:
+
+- The model keeps `PROGRESS.md` in the project root — one bullet per completed
+  milestone, each with its commit reference, plus what remains or failed — and
+  a `ROADMAP.md` ahead of it when the work spans phases. It updates both after
+  every verified milestone and commits them with the work on the same branch;
+  the convention is in its commands-enabled system prompt, so it happens
+  without being asked.
+- The planning flow writes the newest approved plan to `.loom-temp/plan.md`,
+  next to loom.py and outside the workspace, so it survives restarts.
+- `/continue-plan [instructions]` resumes in any session, including a fresh
+  one: it quotes the saved plan into the message and points the model at its
+  durable state — `PROGRESS.md`/`ROADMAP.md` and, when commands are enabled,
+  its working branch (`git status` plus the recent log). With neither a saved
+  plan nor a progress file, it refuses with a pointer at `/plan` instead of
+  guessing. With a plan already open, the message revises it instead.
+- `--drive` (implies `--agentic`; an optional `TURNS`, default 20) is the
+  unattended form of the same resume: the continue-plan message is submitted
+  again after every cleanly ended turn until the model ends a reply with the
+  single word `DONE`, the turn budget is reached, or the first API error
+  stops the run — a failed or interrupted turn rolls its messages back and
+  leaves the branch and `PROGRESS.md` exactly as the last successful turn
+  left them, so the next `/continue-plan` picks up where it stopped.
 
 ## Layout and dependency direction
 
@@ -190,8 +218,11 @@ blocked and protected paths, case-insensitive refusal, redaction-before-
 truncation-and-match, line-number agreement, the read caps, encoding
 round-trips), the tool dispatch allowlist (including the commands
 enabled/disabled gate), the command runner (validation, the denial filter,
-the approval ask, and the time and output caps, with the real shell touched
-only by a handful of python one-liners), the redaction filter, the Ollama
+the approval ask, the time and output caps, and the git guard's main-branch
+rules, with the real shell touched only by a handful of python one-liners and
+temp repositories), the long-task helpers (the resume message builder, the
+DONE stop word, and the drive loop over a fake client), the redaction filter,
+the Ollama
 and Anthropic message translations (the Anthropic one with a fake SSE stream),
 the agent turn loop (with a fake client, including calls the API did not
 type-check), the session state machine, and agentic mode's prompt variants

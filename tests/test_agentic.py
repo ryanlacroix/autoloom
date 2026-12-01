@@ -32,8 +32,14 @@ from core.prompts import (
     USER_APPROVAL_RULE,
     USER_COMMAND_APPROVAL_RULE,
     _AGENTIC_GIT_RULE,
+    _PROGRESS_MEMORY_RULE,
+    continue_plan_note,
+    plan_feedback_note,
+    plan_note,
+    read_only_note,
     system_prompt,
 )
+from core.prompts import DRIVE_NOTE
 
 from tests.test_agent import FakeClient
 from tests.util import WorkspaceTest, make_workspace
@@ -112,6 +118,42 @@ class AgenticPromptTest(unittest.TestCase):
         self.assertNotIn(_AGENTIC_GIT_RULE, system_prompt(commands=True))
         self.assertNotIn(_AGENTIC_GIT_RULE, SYSTEM_PROMPT)
         self.assertNotIn(_AGENTIC_GIT_RULE, system_prompt(agentic=True))
+
+    def test_the_progress_memory_rule_joins_the_commands_prompts(self) -> None:
+        # Long tasks are remembered in files: both commands-enabled shapes
+        # carry the convention identically (which is what keeps the pair-pins
+        # above at one differing line), and a run without commands is prompted
+        # exactly as loom was.
+        self.assertIn(_PROGRESS_MEMORY_RULE, system_prompt(commands=True))
+        self.assertIn(_PROGRESS_MEMORY_RULE, system_prompt(agentic=True, commands=True))
+        self.assertNotIn(_PROGRESS_MEMORY_RULE, SYSTEM_PROMPT)
+        self.assertNotIn(_PROGRESS_MEMORY_RULE, system_prompt(agentic=True))
+
+    def test_the_resume_frames_travel_in_messages_not_in_the_prompt(self) -> None:
+        # /continue-plan and --drive prepend their frame to a message; the
+        # system prompt stays a description of the session's capabilities.
+        for text in (DRIVE_NOTE, continue_plan_note(True), continue_plan_note(False)):
+            self.assertNotIn(text, SYSTEM_PROMPT)
+
+    def test_every_prompt_shape_and_note_assembles(self) -> None:
+        # The assembler joins tuples; a list slipped into a splice crashed
+        # loom.py at import (tuple + list is a TypeError and
+        # SYSTEM_PROMPT = system_prompt() runs at module level), so this pins
+        # every shape and note as the smoke test that catches such a slip at
+        # test time rather than at first launch.
+        for agentic in (False, True):
+            for commands in (False, True):
+                with self.subTest(agentic=agentic, commands=commands):
+                    prompt = system_prompt(agentic=agentic, commands=commands)
+                    self.assertTrue(prompt.startswith("You are a coding assistant"))
+                    self.assertIn("## The tools", prompt)
+                    self.assertIn("## Rules of the workspace", prompt)
+                    self.assertIn("## Working method", prompt)
+                    self.assertIn("## Replies", prompt)
+        for note in (read_only_note, plan_note, plan_feedback_note, continue_plan_note):
+            with self.subTest(note=note.__name__):
+                self.assertTrue(note(False).startswith("["))
+                self.assertTrue(note(True).startswith("["))
 
 
 class AgentPromptTest(unittest.TestCase):

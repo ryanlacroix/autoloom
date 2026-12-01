@@ -47,6 +47,16 @@ the model works unattended, and its system prompt swaps the approval rule so it
 carries the task through instead of pausing. Without either flag, the
 interactive flow is exactly loom's.
 
+Long tasks run in phases, and their state lives in files, not in the
+conversation: the model keeps PROGRESS.md (and a ROADMAP.md when the work
+spans phases) in the workspace — the convention its commands-enabled prompt
+carries — and the planning flow saves the newest plan to .loom-temp/plan.md.
+/continue-plan quotes that saved plan back into a fresh session (or revises an
+open one), pointing the model at its durable state; --drive runs unattended,
+resubmitting the resume message turn after turn (it implies --agentic) until
+the model's reply ends with the word DONE, the turn budget is reached, or the
+first API error stops the run.
+
 Auth: the harness reads every secret, and its own configuration, from config/ —
 a directory inside this repo that is in .gitignore and invisible to the model
 (the Workspace is given config/ as a protected directory: nothing in it can be
@@ -75,8 +85,8 @@ from pathlib import Path
 from ui import splash, style
 from core.agent import Agent
 from core.commands import MAIN_BRANCHES, CommandRunner
-from core.prompts import CONTINUE_MESSAGE, system_prompt
-from core.session import PASTE_FILE, TEMP_DIR, Session, Submit
+from core.prompts import CONTINUE_MESSAGE, DRIVE_DONE_WORD, DRIVE_NOTE, continue_plan_note, system_prompt
+from core.session import PASTE_FILE, PLAN_FILE, TEMP_DIR, Session, Submit
 from api.anthropic_client import AnthropicClient, load_endpoint_config
 from api.http_client import APIConnectionError, APIError
 from api.models import OLLAMA_DEFAULT_MODEL, OLLAMA_MODELS, format_tokens
@@ -295,6 +305,64 @@ def open_in_editor(path: Path) -> bool:
     return True
 
 
+# Long-task state lives in files, and the harness's share of it is .loom-temp/
+# plan.md (saved by the planning flow): /continue-plan and --drive hand that
+# text back to the model together with a pointer at the durable workspace
+# state — the model's own PROGRESS.md/ROADMAP.md and, when it has commands,
+# the branch it was working on.
+PROGRESS_FILES = ("PROGRESS.md", "ROADMAP.md")
+
+
+def read_saved_plan() -> str | None:
+    """The newest saved plan's text from .loom-temp/plan.md, or None.
+
+    A missing file (never created, or /reset's scratch was cleared) is the
+    normal case, so an OSError is reported the same way: no plan text, not a
+    failure of /continue-plan itself.
+    """
+    try:
+        return (TEMP_DIR / PLAN_FILE).read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def build_resume_message(root: Path, commands: bool, user_text: str | None, driven: bool) -> str | None:
+    """The message /continue-plan sends and --drive submits, or None.
+
+    None means there is nothing to resume from — no saved plan file and no
+    PROGRESS.md or ROADMAP.md in the workspace — so a /continue-plan typed
+    into a fresh session is a helpful refusal rather than a hallucinated
+    restart. Otherwise the message is the resume frame (core/prompts.py's
+    continue_plan_note, which names the files and branch that carry the
+    task's state), the saved plan's own text when there is one, the user's
+    extra instructions, and — in drive mode — the paragraph that explains
+    turn-by-turn driving and its DONE ending.
+    """
+    plan_text = read_saved_plan()
+    has_progress = any((root / name).is_file() for name in PROGRESS_FILES)
+    if plan_text is None and not has_progress:
+        return None
+    parts = [continue_plan_note(commands)]
+    if plan_text:
+        parts.append("The saved plan, as it was left:\n\n" + plan_text)
+    if user_text:
+        parts.append(user_text)
+    message = "\n\n".join(parts)
+    if driven:
+        message += DRIVE_NOTE
+    return message
+
+
+def reply_is_done(reply: str) -> bool:
+    """The driver's stop signal: the reply's last non-empty line is the DONE
+    word alone (case and trailing punctuation forgiven), which is exactly how
+    DRIVE_NOTE asks the model to end its final turn. Any other ending keeps
+    the driving going."""
+    lines = [line.strip() for line in reply.split("\n")]
+    non_empty = [line for line in lines if line]
+    return bool(non_empty) and non_empty[-1].rstrip(" .!").casefold() == DRIVE_DONE_WORD.casefold()
+
+
 @command("/help")
 def cmd_help(session, args, line):
     """show this list of commands"""
@@ -415,6 +483,35 @@ def cmd_continue(session, args, line):
     return submit
 
 
+@command("/continue-plan", usage="/continue-plan [instructions]")
+def cmd_continue_plan(session, args, line):
+    """resume the saved plan: quote it back with the task's file and branch state"""
+    # This is the cross-session resume: the conversation it resumed came from
+    # is gone, so the message carries the saved .loom-temp/plan.md text and
+    # points at the durable state the model rebuilds from itself (PROGRESS.md,
+    # ROADMAP.md, and its branch when commands are enabled). Nothing to
+    # continue from is a refusal with a pointer at /plan, not a hallucinated
+    # restart. With a plan already open the message revises it instead of
+    # acting, like any other message would.
+    text = line[len("/continue-plan") :].strip()
+    message = build_resume_message(
+        session.agent.workspace.root, getattr(args, "commands_enabled", False), text or None, driven=False
+    )
+    if message is None:
+        print(
+            style.dim(
+                "  [nothing saved to continue from: no plan in .loom-temp/plan.md and no "
+                "PROGRESS.md or ROADMAP.md in the workspace; start one with /plan <task>]"
+            )
+        )
+        return
+    print(style.dim("  [continue-plan: the saved plan is quoted into the message; the model reads its files and branch itself]"))
+    submit = Submit(message, read_only=getattr(args, "talk", False))
+    if session.plan_mode:
+        return session.as_plan_update(submit)
+    return submit
+
+
 @command("/compact", usage="/compact [instructions]")
 def cmd_compact(session, args, line):
     """replace the conversation history with a summary the model writes"""
@@ -491,6 +588,48 @@ def report_api_error(e: APIError, args) -> None:
             print(style.warning("  [this model may not support thinking: try again with --think off]"))
 
 
+def run_drive(agent: Agent, base_message: str, turns: int, args) -> None:
+    """The --drive loop: submit the resume message, then submit it again after
+    every cleanly ended turn, with no prompt between.
+
+    Each send() is one full agentic turn — auto-continues included — so the
+    driving is the interactive loop's shape with the user's next message
+    replaced by the same fixed one. The loop ends on the DONE word (the
+    reply's last line, as DRIVE_NOTE asks), after `turns` turns, at the first
+    API failure, or at Ctrl+C; a failed or interrupted turn rolls its
+    messages back and leaves the workspace state exactly as the last
+    successful turn left it, so a later launch continues from the same
+    branch and PROGRESS.md.
+    """
+    for turn in range(1, turns + 1):
+        print(f"\n{style.bold(f'[drive: turn {turn}/{turns}]')}")
+        history_len = len(agent.messages)
+        try:
+            agent.send(base_message)
+        except KeyboardInterrupt:
+            print("\n" + style.warning("  [interrupted; the driving stops here]"))
+            del agent.messages[history_len:]
+            return
+        except APIError as e:
+            report_api_error(e, args)
+            del agent.messages[history_len:]
+            return
+        except APIConnectionError as e:
+            print(style.error(f"  [could not reach the API: {e}; the driving stops here]"))
+            del agent.messages[history_len:]
+            return
+        if reply_is_done(agent.last_reply_text()):
+            print(style.success("  DONE") + style.dim("  [drive: the plan reports completion]"))
+            return
+    print(
+        "\n"
+        + style.dim(
+            f"[drive: {turns} turns reached; continue interactively — the saved plan, PROGRESS.md "
+            "and the branch carry the state a later /continue-plan picks up]"
+        )
+    )
+
+
 def main() -> None:
     # Rebinds the module's MODEL_CHOICES when an endpoint config supplies its own list.
     global MODEL_CHOICES
@@ -526,6 +665,19 @@ def main() -> None:
         help="the branch name(s) the git guard keeps from moving — the model may work on "
         "its own branches but never on main, and pushes to main are blocked "
         f"(comma-separated; default: {', '.join(MAIN_BRANCHES)})",
+    )
+    parser.add_argument(
+        "--drive",
+        nargs="?",
+        const=20,
+        default=None,
+        type=int,
+        metavar="TURNS",
+        help="unattended drive mode (implies --agentic): instead of waiting at the prompt, the "
+        "same continue-plan message is submitted again after every cleanly ended turn, for at "
+        f"most TURNS turns (default: 20); the model ends the driving by finishing its reply "
+        f"with the single word {DRIVE_DONE_WORD} once the whole plan is complete, and the run "
+        "also stops on the first API error",
     )
     parser.add_argument(
         "--talk",
@@ -583,6 +735,17 @@ def main() -> None:
         # fire, while --agentic exists to run unattended. Neither reading of the
         # pair is what it says, so the run stops here.
         parser.error("--agentic is autonomous, --talk is read-only; drop one of them")
+    # --drive is the unattended shape of --agentic: the auto-approvals and
+    # auto-continues are what let turns keep moving with no one at the prompt,
+    # so implying it is the honest spelling of a flag meant for long tasks.
+    drive_turns: int | None = None
+    if args.drive is not None:
+        if args.talk:
+            parser.error("--drive is autonomous, --talk is read-only; drop one of them")
+        if args.drive < 1:
+            parser.error("--drive needs a positive number of turns")
+        args.agentic = True
+        drive_turns = args.drive
 
     # The provider: Ollama by default, or the Anthropic-compatible /v1/messages
     # endpoint only when --api-config names a file — anthropic_config.json's
@@ -649,6 +812,9 @@ def main() -> None:
     # from this one switch, so they cannot drift apart. A run without either
     # flag has no run_command at all, exactly as loom's did.
     commands_enabled = args.agentic or args.allow_commands
+    # The commands switch /continue-plan's note mentions git on: stashed here
+    # so the command handlers (which get args) see the same switch main used.
+    args.commands_enabled = commands_enabled
     # The branches the git guard protects: default main and master, or the
     # names the user gave (--main-branch), so a repo whose integration branch
     # is named otherwise is guarded the same way. Names are freed of
@@ -755,6 +921,14 @@ def main() -> None:
         print(style.dim("The model can read and write files here only. No commands can be run, and .git is protected."))
     if args.agentic:
         print(style.warning("Agentic mode: writes and command runs are auto-approved; cut-off replies continue on their own; git work goes on the model's own branches — main is protected."))
+    if drive_turns is not None:
+        print(
+            style.warning(
+                f"Drive mode: the continue-plan message is submitted again after every ended turn "
+                f"for at most {drive_turns} turns; the run ends when a reply finishes with the "
+                f"single word {DRIVE_DONE_WORD}."
+            )
+        )
     if args.talk:
         print(style.warning("Read-only mode: every message behaves like /talk; no files can be changed, and no commands can run."))
     else:
@@ -765,6 +939,24 @@ def main() -> None:
     # the prompt label, the plan file, and the paste quoting all owned by one
     # place (core/session.py).
     session = Session(agent, args.think)
+
+    # Drive mode has no prompt at all: the resume message is built once (the
+    # saved plan's text does not change while it runs — the model re-reads its
+    # own PROGRESS.md each turn) and submitted again after every ended turn
+    # until DONE, the turn budget, or the first API failure ends the run.
+    if drive_turns is not None:
+        base_message = build_resume_message(root, commands_enabled, None, driven=True)
+        if base_message is None:
+            print(
+                style.warning(
+                    "Drive mode needs something to continue: no saved plan in "
+                    ".loom-temp/plan.md and no PROGRESS.md or ROADMAP.md in the workspace. "
+                    "Run /plan first, or pass --drive once a plan exists."
+                )
+            )
+            return
+        run_drive(agent, base_message, drive_turns, args)
+        return
 
     while True:
         try:

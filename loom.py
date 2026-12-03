@@ -525,10 +525,12 @@ def cmd_continue_plan(session, args, line):
 
 @command("/compact", usage="/compact [instructions]")
 def cmd_compact(session, args, line):
-    """replace the conversation history with a summary the model writes"""
-    # One tool-free API call asks for the whole history's summary (plus any
-    # focus instructions typed after the word); only a completed summary becomes
-    # the new history, so a failed or unusable one changes nothing. A pending
+    """summarize everything older than the last two turns (those stay, stale tool results trimmed)"""
+    # One tool-free API call asks for the summary of everything older than the
+    # kept turns — the recent turns stay verbatim, their stale tool results
+    # trimmed — plus any focus instructions typed after the word; only a
+    # completed summary becomes the new history, so a failed or unusable one
+    # changes nothing. A pending
     # paste stays pending, and plan mode keeps its state: the summary carries
     # the plan discussion forward. agent.compact raises API/connection errors
     # for the caller to report, because the loop's own except only wraps
@@ -661,7 +663,8 @@ def main() -> None:
         "without the diff review --yes also skips, and replies cut off by the output "
         "limit continue automatically (up to 10 times); once the context passes 200k "
         "input tokens the conversation is compacted automatically (the model summarizes "
-        "it, exactly as /compact does); also implies --allow-commands, "
+        "what precedes the last two turns, which stay verbatim with stale tool results "
+        "trimmed — exactly as /compact does); also implies --allow-commands, "
         "since an unattended run needs to test its own work; the model reports what "
         "it changed and ran",
     )
@@ -987,7 +990,8 @@ def main() -> None:
         print(
             style.warning(
                 "Agentic mode: writes, command runs and screen captures are auto-approved; cut-off replies "
-                "continue on their own; the context is compacted automatically past 200k input tokens; "
+                "continue on their own; the context is compacted automatically past 200k input tokens "
+                "(the last two turns stay verbatim, older tool results are trimmed); "
                 "git work goes on the model's own branches — main is protected."
             )
         )

@@ -9,9 +9,11 @@ from core.prompts import (
     COMPACT_FOCUS,
     COMPACT_NOTE,
     COMPACT_SUMMARY_NOTE,
+    COMPACT_TAIL_NOTE,
     CONTINUE_MESSAGE,
     PLAN_APPROVED_NOTE,
     SYSTEM_PROMPT,
+    TOOL_RESULT_TRIMMED_NOTE,
     plan_feedback_note,
     plan_note,
     read_only_note,
@@ -36,6 +38,14 @@ MAX_AUTO_CONTINUES = 10
 # never fires without --agentic.
 AUTO_COMPACT_INPUT_TOKENS = 200_000
 
+# The hybrid compaction's window, and the between-turns trim's: this many most
+# recent turns stay in the conversation verbatim when the context is compacted,
+# and the turns before them are what the summary covers. Tool results of turns
+# older than the window are the context's real bloat — a 1 MB read_file page
+# repaid on every request — so trim_tool_results swaps them for the placeholder
+# with or without a compaction.
+KEEP_RECENT_TURNS = 2
+
 # Tools that change files, plus the one that runs commands: refused by name in
 # read-only messages (/talk, /plan) so the tool list itself can stay identical
 # in every request. A command counts like a write here — it can install,
@@ -58,6 +68,69 @@ def cut_off_reason(content: list) -> str:
             "(with Ollama, --think low at startup sets a shorter budget)."
         )
     return f"Response hit the {MAX_TOKENS:,}-token output limit and was cut off."
+
+
+def turn_starts(messages: list) -> list[int]:
+    """The indices of the messages that begin a user turn.
+
+    A turn starts at a user message whose content is plain text — exactly what
+    send()/run_turn append for every user submission; a message carrying tool
+    results is a user message too, but its content is a list of typed blocks,
+    so the two never collide. Compaction may only cut at these boundaries:
+    dropping into the middle of a turn orphans tool_results from their
+    tool_use (the Anthropic API rejects the request, and Ollama's translation
+    loses the tool name), while whole turns stay valid for both clients.
+    """
+    return [
+        index
+        for index, message in enumerate(messages)
+        if message["role"] == "user" and isinstance(message["content"], str)
+    ]
+
+
+def trim_tool_results(messages: list, boundary_turns: int) -> list:
+    """The messages with older turns' tool results replaced by the placeholder.
+
+    The newest `boundary_turns` user turns keep their tool results untouched —
+    the contents the model is currently working from — and every older turn's
+    tool_result content becomes TOOL_RESULT_TRIMMED_NOTE (a str, which both
+    clients accept for a tool_result), preserving the block's tool_use_id and
+    is_error so the tool pairing and the failure record stay intact. Message
+    dicts are copied only where they change and reused where they do not, so
+    the result can be stored without disturbing the caller's history — a
+    compaction must leave it untouched on failure. A history with nothing
+    beyond the window comes back unchanged; re-trimming an already trimmed
+    result is a no-op.
+    """
+    starts = turn_starts(messages)
+    if len(starts) <= boundary_turns:
+        return list(messages)
+    window = starts[-boundary_turns]
+    result = []
+    for index, message in enumerate(messages):
+        content = message["content"]
+        if (
+            index >= window
+            or message["role"] != "user"
+            or not isinstance(content, list)
+            or not any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+        ):
+            result.append(message)
+            continue
+        trimmed = []
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_result"
+                and block.get("content") != TOOL_RESULT_TRIMMED_NOTE
+            ):
+                replacement = dict(block)
+                replacement["content"] = TOOL_RESULT_TRIMMED_NOTE
+                trimmed.append(replacement)
+            else:
+                trimmed.append(block)
+        result.append({"role": "user", "content": trimmed})
+    return result
 
 
 class Agent:
@@ -108,6 +181,9 @@ class Agent:
         # passes AUTO_COMPACT_INPUT_TOKENS, the history is summarized (compact(),
         # the same call /compact makes) before the next request, so an unattended
         # run keeps going instead of reaching the endpoint's context window.
+        # run_turn also trims turns' older tool results to placeholders between
+        # turns (trim_tool_results), so a spent read_file page is not repaid on
+        # every later request.
         self.agentic = agentic
         # The tool definitions request_body() sends: the six base tools, plus
         # run_command and screenshot when the harness enabled them (loom.py
@@ -190,17 +266,26 @@ class Agent:
                 )
         return ""
 
-    def compact(self, focus: str | None = None, turn_usage: Usage | None = None) -> Usage | None:
-        """Replace the whole conversation with a summary the model writes (/compact).
+    def compact(self, focus: str | None = None, turn_usage: Usage | None = None, keep_recent: int = KEEP_RECENT_TURNS) -> Usage | None:
+        """Replace everything older than the kept turns with a summary the model writes.
 
-        One tool-free API call sends the history with a fixed note after it asking
-        for that summary (plus any focus instructions the user typed), and it
-        streams like an ordinary reply. Only a complete reply with summary text
-        compacts: that text, redacted like everything else joining the
-        conversation, then becomes the new single history message. Otherwise the
+        The hybrid compaction: the harness decides the cut itself — never the
+        model, which sees prose, not indices. The keep_recent most recent turns
+        stay in the conversation verbatim and only the older prefix is
+        summarized by one tool-free call; the call sees the prefix, the summary
+        request, and the kept tail (whose older turns' tool results are already
+        trimmed to placeholders), so the model knows exactly what stays and
+        keeps its summary to the prefix. Only a complete reply with summary text
+        commits: the history becomes [summary] + trimmed tail. Otherwise the
         history stays exactly as it was and this prints why instead (an empty or
         cut-off summary, a refusal, a stray tool call) — the response shape of a
         normal turn, so nothing here can strand a half-written compaction.
+
+        With nothing older than the kept turns there is nothing worth
+        summarizing, so the call is skipped and a note printed — a fresh
+        conversation must not pay a full-history call to learn that.
+        keep_recent=0 summarizes the whole history, the old whole-conversation
+        form.
 
         turn_usage, when given (the auto-compact call inside run_turn), receives
         the call's token counts instead of the session totals: the turn's footer
@@ -213,11 +298,29 @@ class Agent:
         """
         if not self.messages:
             raise ValueError("nothing to compact")
-        note = COMPACT_NOTE
+        starts = turn_starts(self.messages)
+        if keep_recent == 0:
+            boundary = len(self.messages)  # the old whole-history form: no tail
+        elif len(starts) > keep_recent:
+            boundary = starts[len(starts) - keep_recent]
+        else:
+            boundary = 0  # nothing older than the kept turns
+        prefix = self.messages[:boundary]
+        if not prefix:
+            print(
+                "\n"
+                + style.dim("  [nothing older than the kept turns to summarize; the conversation is unchanged]")
+            )
+            return None
+        # The kept tail is trimmed (its newest turn keeps its tool results) into
+        # a private copy that only joins the live history when a complete
+        # summary commits — a failed call must leave the history untouched.
+        tail = trim_tool_results(self.messages[boundary:], 1)
+        note = COMPACT_NOTE + (COMPACT_TAIL_NOTE if tail else "")
         if focus:
             note += COMPACT_FOCUS.format(focus=focus) + "\n"
         printer = StreamPrinter(self.model, self.show_thinking)
-        response = self.client.create_message(self.compact_body(note), printer)
+        response = self.client.create_message(self.compact_body(note, prefix, tail), printer)
         call_usage = response.get("usage") or Usage()
         # The call completed, so it counts even when its summary is unusable: in
         # the caller's turn when auto-compacted (turn_usage given), or straight
@@ -246,25 +349,27 @@ class Agent:
             return None
         if self.redactor:
             text = self.redactor.redact(text)
-        self.messages = [{"role": "user", "content": COMPACT_SUMMARY_NOTE + text}]
+        self.messages = [{"role": "user", "content": COMPACT_SUMMARY_NOTE + text}] + tail
         # The old measurement described the history that just left; the next
-        # turn's first call re-measures the summary-sized context. A failed
-        # compact keeps both the history and the measurement.
+        # turn's first call re-measures the summary-and-tail-sized context. A
+        # failed compact keeps both the history and the measurement — and
+        # neither the note nor the trim ever existed outside the call's copy.
         self.context_input = 0
         return call_usage
 
-    def compact_body(self, note: str) -> dict:
+    def compact_body(self, note: str, prefix: list, tail: list) -> dict:
         """The body of the one-off compact call: like request_body(), minus the
         tools — the reply must be summary prose, and a call that cannot name a
         tool cannot run one. The model, the output limit and the system prompt
-        (this agent's, agentic or not) are unchanged; the messages are a copy of
-        the history plus the summary request as the last user message, so a
-        failed compact never leaves the note stranded in the live history."""
+        (this agent's, agentic or not) are unchanged; the messages are the
+        prefix being summarized, the summary request, and the kept tail (whose
+        trim is this call's private copy), so a failed compact never strands
+        the note or the trim in the live history."""
         return {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
             "system": self.system_prompt,
-            "messages": self.messages + [{"role": "user", "content": note}],
+            "messages": prefix + [{"role": "user", "content": note}] + tail,
         }
 
     def request_body(self) -> dict:
@@ -290,9 +395,11 @@ class Agent:
         exactly what it was, /compact typed by hand.
 
         Returns True when the history was replaced, False when an attempt was
-        made and failed (compact() has printed why, and the history is
-        unchanged), None when there was nothing to do. API and connection
-        errors raise, like any other call inside the turn.
+        made and did not change it (compact() has printed why — a failed
+        summary, or nothing older than the kept turns to summarize at all; in
+        either case the trigger line stays crossed, so the caller stops
+        checking until the next user turn), None when there was nothing to do.
+        API and connection errors raise, like any other call inside the turn.
         """
         if not self.agentic or self.context_input < AUTO_COMPACT_INPUT_TOKENS:
             return None
@@ -315,6 +422,13 @@ class Agent:
         # again before every request would repeat the expensive failed call:
         # after one failure the check is off until the next user turn.
         auto_compact_allowed = True
+        # Agentic mode's housekeeping before anything looks at the trigger: the
+        # turns older than the kept window get their tool results swapped for
+        # the placeholder — the raw payloads (a 1 MB read_file page, a test
+        # run's output) are repaid on every request while their essence lives
+        # in the kept turns' texts and the durable files.
+        if self.agentic:
+            self.messages = trim_tool_results(self.messages, KEEP_RECENT_TURNS)
         # Before the new message joins: a history the previous turn left past
         # the line is compacted first, so the message sits on top of the
         # summary intact instead of being folded into it — no resume note is

@@ -6,8 +6,10 @@ standard library. It is loom's locked-down harness by default, plus three
 autoloom deviations: `--agentic`, which turns the approval flow over to the
 harness, resumes cut-off replies automatically, prints interim token counts
 with every call that continues a turn, and compacts the conversation itself
-once the context passes 200k input tokens (the model summarizes it, exactly
-as /compact does), so the model can work unattended,
+once the context passes 200k input tokens — the model summarizes only what
+precedes the last two turns (which stay verbatim, older tool results swapped
+for placeholders, and trimmed between turns with no model call at all), so
+the model can work unattended,
 `--allow-commands`, which lets the model run shell commands in
 its workspace — implied by `--agentic`, since an unattended run needs to test
 its own work and iterate — and `--allow-screenshot`, which lets the model
@@ -120,9 +122,11 @@ and its state lives in files, not in the conversation:
   leaves the branch and `PROGRESS.md` exactly as the last successful turn
   left them, so the next `/continue-plan` picks up where it stopped. In
   agentic mode the context is compacted automatically once it passes 200k
-  input tokens — the model summarizes the conversation (the compact note asks
-  it to keep the task, its state and the next steps), the summary replaces
-  the history, and a fixed note tells the model to carry on — so a drive run
+  input tokens: the harness keeps the last two turns verbatim, swaps older
+  turns' tool results for placeholders — the same trim runs between turns,
+  with no model call at all — and the model summarizes only what precedes
+  them (the compact note asks it to keep the task, its state and the next
+  steps), after which a fixed note tells it to carry on — so a drive run
   normally ends on `DONE` or the turn budget rather than at the endpoint's
   context window. A turn whose history was already compacted keeps that
   compacted conversation after a failure; what the rollback guarantees is the
@@ -275,9 +279,11 @@ and Anthropic message translations (the Anthropic one with a fake SSE stream),
 the agent turn loop (with a fake client, including calls the API did not
 type-check), the interim usage lines (agentic-only, printed for a tool call
 and for a cut-off reply an auto-continue resumes), the automatic compaction
-(an agentic-only inclusive trigger, the mid-task resume note, a failed
-attempt leaving the history unchanged), the session state machine, and
-agentic mode's prompt variants
+(an agentic-only inclusive trigger, the hybrid tail — the last turns kept
+verbatim with older ones summarized and their stale tool results trimmed —
+the mid-task resume note, a failed attempt leaving the history unchanged),
+the between-turns trim (the kept window, payload and error-flag preservation,
+idempotence), the session state machine, and agentic mode's prompt variants
 (each differing from its interactive counterpart in exactly the approval
 rule). Run them
 before and after any

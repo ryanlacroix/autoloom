@@ -221,10 +221,11 @@ class AgentPromptTest(unittest.TestCase):
 
     def test_the_default_prompt_is_the_shared_one(self) -> None:
         # A run without --agentic creates no Agent(system_prompt=...), so this is
-        # the exact body loom has always sent.
+        # the exact body loom has always sent. The empty prefix and tail are the
+        # keep_recent=0 shape: the whole history summarized, nothing kept.
         agent = self.make_agent()
         self.assertEqual(agent.request_body()["system"], SYSTEM_PROMPT)
-        self.assertEqual(agent.compact_body("note")["system"], SYSTEM_PROMPT)
+        self.assertEqual(agent.compact_body("note", [], [])["system"], SYSTEM_PROMPT)
 
     def test_the_agentic_prompt_is_used_when_given(self) -> None:
         # Both prompt-carrying bodies share the agent's system_prompt, so a
@@ -232,7 +233,7 @@ class AgentPromptTest(unittest.TestCase):
         agent = self.make_agent(system_prompt=system_prompt(agentic=True, commands=True))
         expected = system_prompt(agentic=True, commands=True)
         self.assertEqual(agent.request_body()["system"], expected)
-        self.assertEqual(agent.compact_body("note")["system"], expected)
+        self.assertEqual(agent.compact_body("note", [], [])["system"], expected)
 
 
 class AgenticApprovalTest(unittest.TestCase):

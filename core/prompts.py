@@ -373,3 +373,20 @@ AUTO_COMPACT_RESUME_MESSAGE = (
     "state and its next steps are in the summary you wrote. Continue the task from where it "
     "left off.]"
 )
+
+# Appended to COMPACT_NOTE by the hybrid compaction (agent.py's compact): the
+# summary call sees the kept tail after this note, so the model knows exactly
+# what stays and keeps its summary to the older part.
+COMPACT_TAIL_NOTE = (
+    "[The messages after this note are kept in the conversation verbatim and are not part of "
+    "your summary — summarize only the conversation before this note, so nothing in the kept "
+    "part is lost or repeated.]\n\n"
+)
+
+# Replaces a tool result's content when agent.py's trim strips it: the raw
+# payload of an older turn is the context's real bloat, repaid on every
+# request, while the structure around it (the pairing id, the failure record)
+# stays and both clients accept a plain string here.
+TOOL_RESULT_TRIMMED_NOTE = (
+    "[Older tool result removed to keep the context small. Re-run the tool if you need it again.]"
+)

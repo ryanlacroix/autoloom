@@ -7,8 +7,13 @@ from unittest import mock
 
 from api.http_client import APIError
 from api.models import Usage, format_tokens
-from core.agent import MAX_TOKENS, Agent, cut_off_reason
-from core.prompts import COMPACT_NOTE, COMPACT_SUMMARY_NOTE, SYSTEM_PROMPT
+from core.agent import AUTO_COMPACT_INPUT_TOKENS, MAX_TOKENS, Agent, cut_off_reason
+from core.prompts import (
+    AUTO_COMPACT_RESUME_MESSAGE,
+    COMPACT_NOTE,
+    COMPACT_SUMMARY_NOTE,
+    SYSTEM_PROMPT,
+)
 from core.redact import Redactor
 from core.tools import TOOLS, all_tools
 
@@ -436,6 +441,183 @@ class AgentCompactTest(WorkspaceTest):
         agent.messages = [dict(m) for m in self.HISTORY]
         agent.compact()
         self.assertEqual(agent.messages[0]["content"], COMPACT_SUMMARY_NOTE + "the note held <redacted>")
+
+
+class AgentAutoCompactTest(WorkspaceTest):
+    """The auto-compact: agentic mode's automatic /compact.
+
+    Past AUTO_COMPACT_INPUT_TOKENS input tokens the history is replaced with
+    the model's own summary (the same tool-free call /compact makes) before
+    the next request, and the turn carries on — mid-task with the fixed resume
+    note, at a turn's start with the new message itself as the instruction. A
+    failed attempt leaves the history unchanged and is not retried within the
+    turn. Without --agentic nothing automatic happens.
+    """
+
+    HISTORY = [
+        {"role": "user", "content": "do the long task"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "list_directory", "input": {"path": "."}}],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "(empty directory)"}]},
+    ]
+
+    def make_agent(self, responses: list, **kwargs) -> Agent:
+        return Agent(FakeClient(responses), self.ws, model="test-model", **kwargs)
+
+    def test_the_threshold_is_inclusive_and_agentic_only(self) -> None:
+        agent = self.make_agent(
+            [{"content": [{"type": "text", "text": "s"}], "stop_reason": "end_turn"}], agentic=True
+        )
+        agent.messages = [{"role": "user", "content": "the task so far"}]
+        agent.context_input = AUTO_COMPACT_INPUT_TOKENS - 1
+        with redirect_stdout(io.StringIO()):
+            self.assertIsNone(agent.maybe_auto_compact(Usage()))
+            agent.context_input = AUTO_COMPACT_INPUT_TOKENS  # exactly the line: it fires
+            turn_usage = Usage()
+            self.assertTrue(agent.maybe_auto_compact(turn_usage))
+        self.assertEqual(agent.messages, [{"role": "user", "content": COMPACT_SUMMARY_NOTE + "s"}])
+        self.assertEqual(agent.context_input, 0)  # the next request re-measures the summary-sized history
+        self.assertEqual(agent.session_usage.input, 0)  # the call went to the turn, not the session totals
+        quiet = self.make_agent([])
+        quiet.context_input = AUTO_COMPACT_INPUT_TOKENS
+        with redirect_stdout(io.StringIO()):
+            self.assertIsNone(quiet.maybe_auto_compact(Usage()))
+        self.assertEqual(quiet.messages, [])
+
+    def test_mid_turn_compaction_resumes_with_the_fixed_note(self) -> None:
+        agent = self.make_agent(
+            [
+                {  # the tool call whose result pushes the context over the line
+                    "content": [{"type": "tool_use", "id": "t1", "name": "list_directory", "input": {"path": "."}}],
+                    "stop_reason": "tool_use",
+                    "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_000, 10),
+                },
+                {  # the auto-compact call: the model writes the summary
+                    "content": [{"type": "text", "text": "the task, its state, and what remains"}],
+                    "stop_reason": "end_turn",
+                    "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_050, 900),
+                },
+                {  # the resumed request, and the turn carries on to its end
+                    "content": [{"type": "text", "text": "carried on"}],
+                    "stop_reason": "end_turn",
+                    "usage": Usage(3_400, 50),
+                },
+            ],
+            agentic=True,
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("do the long task")
+        text = out.getvalue()
+        self.assertIn("compacting automatically", text)
+        self.assertEqual(
+            agent.messages,
+            [
+                {"role": "user", "content": COMPACT_SUMMARY_NOTE + "the task, its state, and what remains"},
+                {"role": "user", "content": AUTO_COMPACT_RESUME_MESSAGE},
+                {"role": "assistant", "content": [{"type": "text", "text": "carried on"}]},
+            ],
+        )
+        # The compact call carried the whole history and no tool definitions.
+        self.assertEqual(set(agent.client.bodies[1]), {"model", "max_tokens", "system", "messages"})
+        self.assertEqual(agent.client.bodies[1]["messages"][:-1], self.HISTORY)
+        # The turn footer reports the whole turn, compaction included; the
+        # session totals count every call exactly once.
+        self.assertIn("[context 3.4k, 960 output]", text)
+        self.assertEqual(
+            agent.session_usage.input,
+            (AUTO_COMPACT_INPUT_TOKENS + 1_000) + (AUTO_COMPACT_INPUT_TOKENS + 1_050) + 3_400,
+        )
+
+    def test_turn_start_compaction_keeps_the_new_message_intact(self) -> None:
+        agent = self.make_agent(
+            [
+                {  # the auto-compact call summarizing what the earlier turns left
+                    "content": [{"type": "text", "text": "state so far"}],
+                    "stop_reason": "end_turn",
+                },
+                {  # the new message's own turn
+                    "content": [{"type": "text", "text": "started"}],
+                    "stop_reason": "end_turn",
+                },
+            ],
+            agentic=True,
+        )
+        agent.messages = [dict(m) for m in self.HISTORY]
+        agent.context_input = AUTO_COMPACT_INPUT_TOKENS + 5_000  # what the previous turn left measured
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("continue the task")
+        self.assertIn("compacting automatically", out.getvalue())
+        self.assertEqual(
+            agent.messages,
+            [
+                {"role": "user", "content": COMPACT_SUMMARY_NOTE + "state so far"},
+                {"role": "user", "content": "continue the task"},
+                {"role": "assistant", "content": [{"type": "text", "text": "started"}]},
+            ],
+        )
+        # No resume note: the new message itself is the instruction, sitting on
+        # top of the summary instead of being folded into it.
+        self.assertNotIn(AUTO_COMPACT_RESUME_MESSAGE, [m["content"] for m in agent.messages])
+        self.assertEqual(
+            agent.client.bodies[1]["messages"][:2],
+            [
+                {"role": "user", "content": COMPACT_SUMMARY_NOTE + "state so far"},
+                {"role": "user", "content": "continue the task"},
+            ],
+        )
+
+    def test_a_failed_attempt_leaves_the_history_and_quits_retrying(self) -> None:
+        agent = self.make_agent(
+            [
+                {  # the tool call that crosses the line
+                    "content": [{"type": "tool_use", "id": "t1", "name": "list_directory", "input": {"path": "."}}],
+                    "stop_reason": "tool_use",
+                    "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_000, 10),
+                },
+                {  # the compact attempt fails: the model declines to summarize
+                    "content": [{"type": "text", "text": "no"}],
+                    "stop_reason": "refusal",
+                },
+                {  # the turn goes on, unchecked, with the original history
+                    "content": [{"type": "text", "text": "carried on"}],
+                    "stop_reason": "end_turn",
+                },
+            ],
+            agentic=True,
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("do the long task")
+        self.assertIn("declined to summarize", out.getvalue())
+        # The request after the failed attempt carried the original history
+        # unchanged — no summary, no resume note, and no second attempt.
+        self.assertEqual(
+            agent.client.bodies[2]["messages"],
+            [dict(m) for m in self.HISTORY]
+            + [{"role": "assistant", "content": [{"type": "text", "text": "carried on"}]}],
+        )
+        self.assertNotIn(AUTO_COMPACT_RESUME_MESSAGE, [m["content"] for m in agent.messages])
+        self.assertEqual(agent.session_usage.input, AUTO_COMPACT_INPUT_TOKENS + 1_000)
+
+    def test_interactive_mode_is_unchanged(self) -> None:
+        # No --agentic: the same oversized context triggers nothing.
+        agent = self.make_agent(
+            [
+                {
+                    "content": [{"type": "tool_use", "id": "t1", "name": "list_directory", "input": {"path": "."}}],
+                    "stop_reason": "tool_use",
+                    "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_000, 10),
+                },
+                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"},
+            ]
+        )
+        agent.context_input = AUTO_COMPACT_INPUT_TOKENS
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("list the root")
+        self.assertNotIn("compacting", out.getvalue())
+        self.assertEqual(len(agent.messages), 4)
+        self.assertEqual(len(agent.client.bodies), 2)  # no third (compact) call
 
 
 if __name__ == "__main__":

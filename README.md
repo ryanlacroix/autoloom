@@ -4,8 +4,10 @@ A minimal coding harness for Ollama Cloud models — or any Anthropic-compatible
 `/v1/messages` endpoint via `--api-config` — written with only the Python
 standard library. It is loom's locked-down harness by default, plus three
 autoloom deviations: `--agentic`, which turns the approval flow over to the
-harness and resumes cut-off replies automatically so the model can work
-unattended, `--allow-commands`, which lets the model run shell commands in
+harness, resumes cut-off replies automatically, and compacts the conversation
+itself once the context passes 200k input tokens (the model summarizes it,
+exactly as /compact does), so the model can work unattended,
+`--allow-commands`, which lets the model run shell commands in
 its workspace — implied by `--agentic`, since an unattended run needs to test
 its own work and iterate — and `--allow-screenshot`, which lets the model
 capture the screen (or one window) and see it, implied by `--agentic` too,
@@ -115,7 +117,15 @@ and its state lives in files, not in the conversation:
   single word `DONE`, the turn budget is reached, or the first API error
   stops the run — a failed or interrupted turn rolls its messages back and
   leaves the branch and `PROGRESS.md` exactly as the last successful turn
-  left them, so the next `/continue-plan` picks up where it stopped.
+  left them, so the next `/continue-plan` picks up where it stopped. In
+  agentic mode the context is compacted automatically once it passes 200k
+  input tokens — the model summarizes the conversation (the compact note asks
+  it to keep the task, its state and the next steps), the summary replaces
+  the history, and a fixed note tells the model to carry on — so a drive run
+  normally ends on `DONE` or the turn budget rather than at the endpoint's
+  context window. A turn whose history was already compacted keeps that
+  compacted conversation after a failure; what the rollback guarantees is the
+  durable state.
 
 ## Layout and dependency direction
 
@@ -262,7 +272,9 @@ DONE stop word, and the drive loop over a fake client), the redaction filter,
 the Ollama
 and Anthropic message translations (the Anthropic one with a fake SSE stream),
 the agent turn loop (with a fake client, including calls the API did not
-type-check), the session state machine, and agentic mode's prompt variants
+type-check), the automatic compaction (an agentic-only inclusive trigger, the
+mid-task resume note, a failed attempt leaving the history unchanged), the
+session state machine, and agentic mode's prompt variants
 (each differing from its interactive counterpart in exactly the approval
 rule). Run them
 before and after any

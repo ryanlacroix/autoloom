@@ -659,7 +659,9 @@ def main() -> None:
         action="store_true",
         help="agentic mode: every file write and command run is approved automatically, "
         "without the diff review --yes also skips, and replies cut off by the output "
-        "limit continue automatically (up to 10 times); also implies --allow-commands, "
+        "limit continue automatically (up to 10 times); once the context passes 200k "
+        "input tokens the conversation is compacted automatically (the model summarizes "
+        "it, exactly as /compact does); also implies --allow-commands, "
         "since an unattended run needs to test its own work; the model reports what "
         "it changed and ran",
     )
@@ -982,7 +984,13 @@ def main() -> None:
                 )
             )
     if args.agentic:
-        print(style.warning("Agentic mode: writes, command runs and screen captures are auto-approved; cut-off replies continue on their own; git work goes on the model's own branches — main is protected."))
+        print(
+            style.warning(
+                "Agentic mode: writes, command runs and screen captures are auto-approved; cut-off replies "
+                "continue on their own; the context is compacted automatically past 200k input tokens; "
+                "git work goes on the model's own branches — main is protected."
+            )
+        )
     if drive_turns is not None:
         print(
             style.warning(

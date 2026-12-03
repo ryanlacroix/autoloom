@@ -362,3 +362,14 @@ COMPACT_SUMMARY_NOTE = (
     "Treat it as your context for continuing the work, and reply to the user's next message as "
     "usual.]\n\n"
 )
+
+# Sent by the auto-compact (core.agent's maybe_auto_compact) after a compaction
+# mid-task: the summary replaced the history the current task lived in, so this
+# tells the model to pick the task back up — deliberately separate from
+# CONTINUE_MESSAGE, whose "cut off by the output limit" wording describes a
+# different event.
+AUTO_COMPACT_RESUME_MESSAGE = (
+    "[The conversation above was compacted to fit the context window; the current task, its "
+    "state and its next steps are in the summary you wrote. Continue the task from where it "
+    "left off.]"
+)

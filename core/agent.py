@@ -5,6 +5,7 @@ from ui.stream import StreamPrinter
 from api.ollama_client import OllamaClient
 from api.models import Usage, format_tokens
 from core.prompts import (
+    AUTO_COMPACT_RESUME_MESSAGE,
     COMPACT_FOCUS,
     COMPACT_NOTE,
     COMPACT_SUMMARY_NOTE,
@@ -25,6 +26,15 @@ MAX_TOKENS = 16000
 # output limit (run_turn): each continue can spend MAX_TOKENS of output again,
 # so this caps a runaway turn while leaving room for a long, legitimate sweep.
 MAX_AUTO_CONTINUES = 10
+
+# Agentic mode's auto-compact line: when the measured context passes this many
+# input tokens, run_turn replaces the history with the model's own summary
+# (compact(), the same call /compact makes) before the next request and carries
+# on. It is a trigger, not a cap — an unattended run has no one to type
+# /compact, and the alternative is the endpoint's context window, where the
+# next request simply fails. Interactive sessions keep the manual flow: this
+# never fires without --agentic.
+AUTO_COMPACT_INPUT_TOKENS = 200_000
 
 # Tools that change files, plus the one that runs commands: refused by name in
 # read-only messages (/talk, /plan) so the tool list itself can stay identical
@@ -94,6 +104,10 @@ class Agent:
         # injects, this turns on run_turn's automatic /continue: a reply cut off
         # by the output limit is resumed with the same fixed nudge, bounded by
         # MAX_AUTO_CONTINUES, instead of waiting for the user to type /continue.
+        # It also turns on run_turn's auto-compact: once the measured context
+        # passes AUTO_COMPACT_INPUT_TOKENS, the history is summarized (compact(),
+        # the same call /compact makes) before the next request, so an unattended
+        # run keeps going instead of reaching the endpoint's context window.
         self.agentic = agentic
         # The tool definitions request_body() sends: the six base tools, plus
         # run_command and screenshot when the harness enabled them (loom.py
@@ -177,7 +191,7 @@ class Agent:
                 )
         return ""
 
-    def compact(self, focus: str | None = None) -> Usage | None:
+    def compact(self, focus: str | None = None, turn_usage: Usage | None = None) -> Usage | None:
         """Replace the whole conversation with a summary the model writes (/compact).
 
         One tool-free API call sends the history with a fixed note after it asking
@@ -188,6 +202,11 @@ class Agent:
         history stays exactly as it was and this prints why instead (an empty or
         cut-off summary, a refusal, a stray tool call) — the response shape of a
         normal turn, so nothing here can strand a half-written compaction.
+
+        turn_usage, when given (the auto-compact call inside run_turn), receives
+        the call's token counts instead of the session totals: the turn's footer
+        reports them, and send() folds the turn into the session totals once.
+        Omitted — /compact's call — the totals are updated here, as before.
 
         Returns the call's Usage for the caller's report, or None when nothing
         changed. API and connection errors raise for the caller to report, and
@@ -200,10 +219,14 @@ class Agent:
             note += COMPACT_FOCUS.format(focus=focus) + "\n"
         printer = StreamPrinter(self.model, self.show_thinking)
         response = self.client.create_message(self.compact_body(note), printer)
-        turn_usage = Usage()
-        turn_usage.add(response.get("usage") or Usage())
-        # The call completed, so it counts even when its summary is unusable.
-        self.session_usage.add(turn_usage)
+        call_usage = response.get("usage") or Usage()
+        # The call completed, so it counts even when its summary is unusable: in
+        # the caller's turn when auto-compacted (turn_usage given), or straight
+        # into the session totals (/compact's call).
+        if turn_usage is None:
+            self.session_usage.add(call_usage)
+        else:
+            turn_usage.add(call_usage)
         content = response.get("content", [])
         stop_reason = response.get("stop_reason")
         text = "".join(
@@ -220,7 +243,7 @@ class Agent:
             reason = "the reply held no summary text"
         if reason:
             print("\n" + style.warning(f"  [{reason}; the conversation is unchanged]"))
-            print(style.dim(f"  [{format_tokens(turn_usage.input)} input tokens, {format_tokens(turn_usage.output)} output]"))
+            print(style.dim(f"  [{format_tokens(call_usage.input)} input tokens, {format_tokens(call_usage.output)} output]"))
             return None
         if self.redactor:
             text = self.redactor.redact(text)
@@ -229,7 +252,7 @@ class Agent:
         # turn's first call re-measures the summary-sized context. A failed
         # compact keeps both the history and the measurement.
         self.context_input = 0
-        return turn_usage
+        return call_usage
 
     def compact_body(self, note: str) -> dict:
         """The body of the one-off compact call: like request_body(), minus the
@@ -257,12 +280,60 @@ class Agent:
             "messages": self.messages,
         }
 
+    def maybe_auto_compact(self, turn_usage: Usage) -> bool | None:
+        """Agentic mode's automatic /compact, checked before every request.
+
+        The measured context (context_input, the widest request so far) passing
+        AUTO_COMPACT_INPUT_TOKENS triggers the same compaction /compact makes:
+        one tool-free call summarizes the whole history, and only a complete
+        summary replaces it, leaving context_input zeroed for the next
+        measurement. Nothing fires without --agentic — the interactive flow is
+        exactly what it was, /compact typed by hand.
+
+        Returns True when the history was replaced, False when an attempt was
+        made and failed (compact() has printed why, and the history is
+        unchanged), None when there was nothing to do. API and connection
+        errors raise, like any other call inside the turn.
+        """
+        if not self.agentic or self.context_input < AUTO_COMPACT_INPUT_TOKENS:
+            return None
+        print(
+            "\n"
+            + style.warning(
+                f"  [context {format_tokens(self.context_input)} input tokens, past the "
+                f"{format_tokens(AUTO_COMPACT_INPUT_TOKENS)} auto-compact line: compacting automatically]"
+            )
+        )
+        return self.compact(turn_usage=turn_usage) is not None
+
     def run_turn(self, user_text: str, turn_usage: Usage) -> None:
         # Agentic mode's auto-continues this turn has already spent (see the
         # max_tokens branch); a fresh count per user turn.
         auto_continues = 0
+        # Agentic mode's auto-compact may run more than once inside one long
+        # turn (each success re-measures from the summary's small size), but a
+        # FAILED attempt leaves the measured context past the line, so checking
+        # again before every request would repeat the expensive failed call:
+        # after one failure the check is off until the next user turn.
+        auto_compact_allowed = True
+        # Before the new message joins: a history the previous turn left past
+        # the line is compacted first, so the message sits on top of the
+        # summary intact instead of being folded into it — no resume note is
+        # needed, the message itself is the instruction.
+        if self.maybe_auto_compact(turn_usage) is False:
+            auto_compact_allowed = False
         self.messages.append({"role": "user", "content": user_text})
         while True:
+            # Agentic mode: every tool round trip widens the context, so
+            # re-check before each request. A compaction here replaces the
+            # history the current task lives in, so the model gets the fixed
+            # resume note to pick the task back up.
+            if auto_compact_allowed:
+                compacted = self.maybe_auto_compact(turn_usage)
+                if compacted is False:
+                    auto_compact_allowed = False
+                elif compacted is True:
+                    self.messages.append({"role": "user", "content": AUTO_COMPACT_RESUME_MESSAGE})
             # A fresh printer per API call: the rule only divides a tool-free
             # thinking block from the reply streamed in the same response.
             printer = StreamPrinter(self.model, self.show_thinking)

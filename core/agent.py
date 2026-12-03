@@ -142,11 +142,10 @@ class Agent:
           "update"   a plan-mode message: revise the plan accordingly (read-only)
           "approved" the user accepted the plan: implement it now (writes allowed)
 
-        The summary is printed even if the turn fails part-way, because the
-        API calls that did complete were still sent and counted. The context
-        figure is the newest completed call's prompt tokens (the widest request
-        so far, since each call of a tool loop contains the earlier ones) — a
-        lower bound until the message typed next is counted.
+        In agentic mode run_turn also prints an interim line with the same two
+        figures after every call that continues the turn (a tool request, or a
+        cut-off reply an auto-continue will resume), because a long unattended
+        turn otherwise runs far past the numbers of its last footer.
         """
         turn_usage = Usage()
         self.read_only = read_only or plan in ("start", "update")
@@ -349,6 +348,21 @@ class Agent:
             if stop_reason == "refusal":
                 print("\n" + style.warning("  [The model declined this request.]"))
                 return
+            # Agentic mode's interim token counts: a tool loop can run long past
+            # the last numbers anyone saw (send()'s footer prints only at turn
+            # end), so each count that arrives with a completed call is printed
+            # while the turn keeps going — a tool request continues it by
+            # definition, and so does a cut-off reply an auto-continue will
+            # resume. The turn's last call stays unprinted: the footer owns it.
+            if self.agentic and (
+                stop_reason == "tool_use" or (stop_reason == "max_tokens" and auto_continues < MAX_AUTO_CONTINUES)
+            ):
+                print(
+                    style.dim(
+                        f"  [context {format_tokens(call_usage.input)}, "
+                        f"{format_tokens(turn_usage.output)} output so far]"
+                    )
+                )
             if stop_reason == "max_tokens":
                 print("\n" + style.warning(f"  [{cut_off_reason(content)}]"))
                 # A cut-off tool call has incomplete input and no result, which the

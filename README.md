@@ -4,9 +4,10 @@ A minimal coding harness for Ollama Cloud models — or any Anthropic-compatible
 `/v1/messages` endpoint via `--api-config` — written with only the Python
 standard library. It is loom's locked-down harness by default, plus three
 autoloom deviations: `--agentic`, which turns the approval flow over to the
-harness, resumes cut-off replies automatically, and compacts the conversation
-itself once the context passes 200k input tokens (the model summarizes it,
-exactly as /compact does), so the model can work unattended,
+harness, resumes cut-off replies automatically, prints interim token counts
+with every call that continues a turn, and compacts the conversation itself
+once the context passes 200k input tokens (the model summarizes it, exactly
+as /compact does), so the model can work unattended,
 `--allow-commands`, which lets the model run shell commands in
 its workspace — implied by `--agentic`, since an unattended run needs to test
 its own work and iterate — and `--allow-screenshot`, which lets the model
@@ -272,9 +273,11 @@ DONE stop word, and the drive loop over a fake client), the redaction filter,
 the Ollama
 and Anthropic message translations (the Anthropic one with a fake SSE stream),
 the agent turn loop (with a fake client, including calls the API did not
-type-check), the automatic compaction (an agentic-only inclusive trigger, the
-mid-task resume note, a failed attempt leaving the history unchanged), the
-session state machine, and agentic mode's prompt variants
+type-check), the interim usage lines (agentic-only, printed for a tool call
+and for a cut-off reply an auto-continue resumes), the automatic compaction
+(an agentic-only inclusive trigger, the mid-task resume note, a failed
+attempt leaving the history unchanged), the session state machine, and
+agentic mode's prompt variants
 (each differing from its interactive counterpart in exactly the approval
 rule). Run them
 before and after any

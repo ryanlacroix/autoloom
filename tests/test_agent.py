@@ -125,6 +125,60 @@ class AgentTurnTest(WorkspaceTest):
         self.assertNotIn("1,240", out.getvalue())
         self.assertNotIn("~", out.getvalue())
 
+    def test_agentic_turns_print_interim_usage_when_the_turn_continues(self) -> None:
+        # A tool loop keeps a turn going call after call; each continuing call's
+        # counts print as they arrive, with the turn-end footer still the last.
+        agent = self.make_agent(
+            [
+                {
+                    "content": [{"type": "tool_use", "id": "t1", "name": "list_directory", "input": {"path": "."}}],
+                    "stop_reason": "tool_use",
+                    "usage": Usage(143_000, 50),
+                },
+                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn", "usage": Usage(144_100, 890)},
+            ],
+            agentic=True,
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("list the root")
+        text = out.getvalue()
+        self.assertIn("[context 143k, 50 output so far]", text)
+        self.assertIn("[context 144.1k, 940 output]", text)
+
+    def test_a_resumable_cut_off_prints_the_interim_count_too(self) -> None:
+        agent = self.make_agent(
+            [
+                {
+                    "content": [{"type": "text", "text": "half a reply"}],
+                    "stop_reason": "max_tokens",
+                    "usage": Usage(90_000, MAX_TOKENS),
+                },
+                {"content": [{"type": "text", "text": "the rest"}], "stop_reason": "end_turn", "usage": Usage(91_500, 300)},
+            ],
+            agentic=True,
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("write something long")
+        text = out.getvalue()
+        self.assertIn("[context 90k, 16k output so far]", text)
+        self.assertIn("[continuing automatically (1/10)]", text)
+
+    def test_interactive_turns_print_only_the_turn_end_footer(self) -> None:
+        agent = self.make_agent(
+            [
+                {
+                    "content": [{"type": "tool_use", "id": "t1", "name": "list_directory", "input": {"path": "."}}],
+                    "stop_reason": "tool_use",
+                    "usage": Usage(143_000, 50),
+                },
+                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn", "usage": Usage(144_100, 890)},
+            ]
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("list the root")
+        self.assertIn("[context 144.1k, 940 output]", out.getvalue())
+        self.assertNotIn("output so far", out.getvalue())
+
     def test_read_only_messages_refuse_write_tools(self) -> None:
         agent = self.make_agent(
             [

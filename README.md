@@ -6,7 +6,9 @@ standard library. It is loom's locked-down harness by default, plus three
 autoloom deviations: `--agentic`, which turns the approval flow over to the
 harness, resumes cut-off replies automatically, prints interim token counts
 with every call that continues a turn, and compacts the conversation itself
-once the context passes 200k input tokens — the model summarizes only what
+once the context — measured exactly from the endpoint's usage (input plus the
+prompt-cache creation and read tokens) — passes 200k input tokens — the model
+summarizes only what
 precedes the last two turns (which stay verbatim, older tool results swapped
 for placeholders, and trimmed between turns with no model call at all), so
 the model can work unattended,
@@ -121,10 +123,14 @@ and its state lives in files, not in the conversation:
   stops the run — a failed or interrupted turn rolls its messages back and
   leaves the branch and `PROGRESS.md` exactly as the last successful turn
   left them, so the next `/continue-plan` picks up where it stopped. In
-  agentic mode the context is compacted automatically once it passes 200k
-  input tokens: the harness keeps the last two turns verbatim, swaps older
-  turns' tool results for placeholders — the same trim runs between turns,
-  with no model call at all — and the model summarizes only what precedes
+  agentic mode the context (measured exactly from the endpoint's usage: input
+  plus the prompt-cache creation and read tokens) is compacted automatically
+  once it passes 200k input tokens: the harness keeps the last two units
+  verbatim — user turns
+  and, once a turn runs long, its finished tool round trips — swaps older
+  units' tool results for placeholders — the same trim runs between turns
+  and, at a wider window, before every request mid-turn, with no model call
+  at all — and the model summarizes only what precedes
   them (the compact note asks it to keep the task, its state and the next
   steps), after which a fixed note tells it to carry on — so a drive run
   normally ends on `DONE` or the turn budget rather than at the endpoint's
@@ -279,11 +285,13 @@ and Anthropic message translations (the Anthropic one with a fake SSE stream),
 the agent turn loop (with a fake client, including calls the API did not
 type-check), the interim usage lines (agentic-only, printed for a tool call
 and for a cut-off reply an auto-continue resumes), the automatic compaction
-(an agentic-only inclusive trigger, the hybrid tail — the last turns kept
-verbatim with older ones summarized and their stale tool results trimmed —
-the mid-task resume note, a failed attempt leaving the history unchanged),
-the between-turns trim (the kept window, payload and error-flag preservation,
-idempotence), the session state machine, and agentic mode's prompt variants
+(an agentic-only inclusive trigger, the hybrid tail — the last kept units
+verbatim with older ones summarized and their stale tool results trimmed,
+the live turn's round trips cutting as units — the mid-task resume note, a
+silent no-cut crossing that keeps the check armed, a failed attempt leaving
+the history unchanged), the between-turns trim (the kept window, payload and
+error-flag preservation, idempotence, the per-request live-turn trim), the
+session state machine, and agentic mode's prompt variants
 (each differing from its interactive counterpart in exactly the approval
 rule). Run them
 before and after any

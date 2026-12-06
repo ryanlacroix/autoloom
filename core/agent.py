@@ -29,7 +29,7 @@ MAX_TOKENS = 16000
 # so this caps a runaway turn while leaving room for a long, legitimate sweep.
 MAX_AUTO_CONTINUES = 10
 
-# Agentic mode's auto-compact line: when the measured context passes this many
+# Agentic mode's auto-compact line: when the context passes this many
 # input tokens, run_turn replaces the history with the model's own summary
 # (compact(), the same call /compact makes) before the next request and carries
 # on. It is a trigger, not a cap — an unattended run has no one to type
@@ -39,12 +39,21 @@ MAX_AUTO_CONTINUES = 10
 AUTO_COMPACT_INPUT_TOKENS = 200_000
 
 # The hybrid compaction's window, and the between-turns trim's: this many most
-# recent turns stay in the conversation verbatim when the context is compacted,
-# and the turns before them are what the summary covers. Tool results of turns
-# older than the window are the context's real bloat — a 1 MB read_file page
-# repaid on every request — so trim_tool_results swaps them for the placeholder
-# with or without a compaction.
+# recent units — user turns or tool round trips (cut_points) — stay in the
+# conversation verbatim when the context is compacted, and the units before
+# them are what the summary covers. Tool results older than the window are the
+# context's real bloat — a 1 MB read_file page repaid on every request — so
+# trim_tool_results swaps them for the placeholder with or without a
+# compaction.
 KEEP_RECENT_TURNS = 2
+
+# The between-requests trim's window, used while an agentic turn is live: a
+# turn can run hundreds of round trips with no new user turn in sight, and
+# each round trip's big tool result (a whole read_file page, a full test run)
+# is repaid on every request until something trims it, so run_turn trims to
+# this window before every request. Wider than the between-turns window above,
+# because the model is still working from these results mid-task.
+KEEP_RECENT_ROUNDS = 4
 
 # Tools that change files, plus the one that runs commands: refused by name in
 # read-only messages (/talk, /plan) so the tool list itself can stay identical
@@ -76,10 +85,10 @@ def turn_starts(messages: list) -> list[int]:
     A turn starts at a user message whose content is plain text — exactly what
     send()/run_turn append for every user submission; a message carrying tool
     results is a user message too, but its content is a list of typed blocks,
-    so the two never collide. Compaction may only cut at these boundaries:
-    dropping into the middle of a turn orphans tool_results from their
-    tool_use (the Anthropic API rejects the request, and Ollama's translation
-    loses the tool name), while whole turns stay valid for both clients.
+    so the two never collide. On their own these miss everything a live
+    agentic turn does between its start and its last reply — cut_points adds
+    the tool round trips as the second kind of boundary a trim or compaction
+    may cut at, without orphaning any tool_result from its tool_use.
     """
     return [
         index
@@ -88,11 +97,38 @@ def turn_starts(messages: list) -> list[int]:
     ]
 
 
+def cut_points(messages: list) -> list[int]:
+    """The indices where the conversation splits into drop-safe units.
+
+    Every unit is one of two self-contained shapes: a plain-text user turn
+    (turn_starts) or one tool round trip — an assistant message carrying
+    tool_use blocks plus the tool_result user message that immediately
+    follows. A cut before a unit's first message keeps every tool_result
+    paired with its tool_use no matter where it lands, so whole units are
+    valid for both clients, and trim_tool_results/compact can cut inside one
+    long agentic turn, which otherwise has exactly one user turn for its
+    entire length. The points come back sorted; a unit's interior is never a
+    cut point.
+    """
+    points = list(turn_starts(messages))
+    for index, message in enumerate(messages):
+        content = message["content"]
+        if (
+            message["role"] == "assistant"
+            and isinstance(content, list)
+            and any(isinstance(block, dict) and block.get("type") == "tool_use" for block in content)
+        ):
+            points.append(index)
+    points.sort()
+    return points
+
+
 def trim_tool_results(messages: list, boundary_turns: int) -> list:
     """The messages with older turns' tool results replaced by the placeholder.
 
-    The newest `boundary_turns` user turns keep their tool results untouched —
-    the contents the model is currently working from — and every older turn's
+    The newest `boundary_turns` cut units — user turns or tool round trips
+    (cut_points) — keep their tool results untouched, the contents the model
+    is currently working from, and every older turn's
     tool_result content becomes TOOL_RESULT_TRIMMED_NOTE (a str, which both
     clients accept for a tool_result), preserving the block's tool_use_id and
     is_error so the tool pairing and the failure record stay intact. Message
@@ -102,10 +138,10 @@ def trim_tool_results(messages: list, boundary_turns: int) -> list:
     beyond the window comes back unchanged; re-trimming an already trimmed
     result is a no-op.
     """
-    starts = turn_starts(messages)
-    if len(starts) <= boundary_turns:
+    points = cut_points(messages)
+    if len(points) <= boundary_turns:
         return list(messages)
-    window = starts[-boundary_turns]
+    window = points[-boundary_turns]
     result = []
     for index, message in enumerate(messages):
         content = message["content"]
@@ -164,25 +200,30 @@ class Agent:
         self.show_thinking = show_thinking
         self.messages = []
         self.session_usage = Usage()
-        # The input-token count the API charged for the newest completed call's
-        # prompt: inside a tool loop every request contains all the earlier
-        # ones', so the last call's input is always the widest — the context
-        # window measure the footer in send() prints. It is a lower bound (the
-        # message typed next is not counted yet), and run_turn refreshes it on
-        # every call. compact() and Session.reset zero it when they replace the
-        # history with something that has not been measured yet.
+        # The exact context size of the newest completed call: the endpoint's
+        # usage with the Anthropic formula applied (input + cache-creation +
+        # cache-read tokens, Usage.prompt_tokens), so a prompt-cache hit
+        # counts as much toward the context as its miss. Inside a tool loop
+        # every request contains all the earlier ones', so the last call's
+        # prompt is always the widest — the context figure the footer in
+        # send() prints and maybe_auto_compact measures against. It is a
+        # lower bound (the message typed next is not counted yet), and
+        # run_turn refreshes it on every call. compact() and Session.reset
+        # zero it when they replace the history with something that has not
+        # been measured yet.
         self.context_input = 0
         self.read_only = False
         # --agentic: run unattended. Besides the auto-approving approver loom.py
         # injects, this turns on run_turn's automatic /continue: a reply cut off
         # by the output limit is resumed with the same fixed nudge, bounded by
         # MAX_AUTO_CONTINUES, instead of waiting for the user to type /continue.
-        # It also turns on run_turn's auto-compact: once the measured context
+        # It also turns on run_turn's auto-compact: once the context
         # passes AUTO_COMPACT_INPUT_TOKENS, the history is summarized (compact(),
         # the same call /compact makes) before the next request, so an unattended
         # run keeps going instead of reaching the endpoint's context window.
-        # run_turn also trims turns' older tool results to placeholders between
-        # turns (trim_tool_results), so a spent read_file page is not repaid on
+        # run_turn also trims tool results to placeholders between turns and,
+        # at the wider KEEP_RECENT_ROUNDS window, before every request
+        # (trim_tool_results), so a spent read_file page is not repaid on
         # every later request.
         self.agentic = agentic
         # The tool definitions request_body() sends: the six base tools, plus
@@ -267,11 +308,12 @@ class Agent:
         return ""
 
     def compact(self, focus: str | None = None, turn_usage: Usage | None = None, keep_recent: int = KEEP_RECENT_TURNS) -> Usage | None:
-        """Replace everything older than the kept turns with a summary the model writes.
+        """Replace everything older than the kept units with a summary the model writes.
 
         The hybrid compaction: the harness decides the cut itself — never the
-        model, which sees prose, not indices. The keep_recent most recent turns
-        stay in the conversation verbatim and only the older prefix is
+        model, which sees prose, not indices. The keep_recent most recent
+        units — user turns and tool round trips (cut_points) — stay in the
+        conversation verbatim and only the older prefix is
         summarized by one tool-free call; the call sees the prefix, the summary
         request, and the kept tail (whose older turns' tool results are already
         trimmed to placeholders), so the model knows exactly what stays and
@@ -281,7 +323,7 @@ class Agent:
         cut-off summary, a refusal, a stray tool call) — the response shape of a
         normal turn, so nothing here can strand a half-written compaction.
 
-        With nothing older than the kept turns there is nothing worth
+        With nothing older than the kept units there is nothing worth
         summarizing, so the call is skipped and a note printed — a fresh
         conversation must not pay a full-history call to learn that.
         keep_recent=0 summarizes the whole history, the old whole-conversation
@@ -298,13 +340,13 @@ class Agent:
         """
         if not self.messages:
             raise ValueError("nothing to compact")
-        starts = turn_starts(self.messages)
+        points = cut_points(self.messages)
         if keep_recent == 0:
             boundary = len(self.messages)  # the old whole-history form: no tail
-        elif len(starts) > keep_recent:
-            boundary = starts[len(starts) - keep_recent]
+        elif len(points) > keep_recent:
+            boundary = points[len(points) - keep_recent]
         else:
-            boundary = 0  # nothing older than the kept turns
+            boundary = 0  # nothing older than the kept units
         prefix = self.messages[:boundary]
         if not prefix:
             print(
@@ -387,21 +429,38 @@ class Agent:
     def maybe_auto_compact(self, turn_usage: Usage) -> bool | None:
         """Agentic mode's automatic /compact, checked before every request.
 
-        The measured context (context_input, the widest request so far) passing
+        The exact context (context_input, the widest request so far, cache
+        reads included) passing
         AUTO_COMPACT_INPUT_TOKENS triggers the same compaction /compact makes:
-        one tool-free call summarizes the whole history, and only a complete
-        summary replaces it, leaving context_input zeroed for the next
-        measurement. Nothing fires without --agentic — the interactive flow is
-        exactly what it was, /compact typed by hand.
+        one tool-free call summarizes the units older than the kept window, and
+        only a complete summary replaces it, leaving context_input zeroed for
+        the next measurement. Nothing fires without --agentic — the interactive
+        flow is exactly what it was, /compact typed by hand.
 
-        Returns True when the history was replaced, False when an attempt was
-        made and did not change it (compact() has printed why — a failed
-        summary, or nothing older than the kept turns to summarize at all; in
-        either case the trigger line stays crossed, so the caller stops
-        checking until the next user turn), None when there was nothing to do.
-        API and connection errors raise, like any other call inside the turn.
+        When the history has nothing older than the kept units to summarize —
+        the shape of a live agentic turn that is still young in round trips —
+        there is no call to make, so nothing is spent and None comes back: the
+        between-requests trim (re-run here for completeness at its own wider
+        window) shrinks the next request instead, and the check keeps running
+        without any latch, so a turn that grows enough round trips later still
+        compacts within the turn. Only a genuinely failed summary call is
+        expensive enough to latch.
+
+        Returns True when the history was replaced, False when a summary call
+        was attempted and did not change the history (compact() has printed
+        why — a refused, cut-off or tool-calling summary; the trigger line
+        stays crossed, so the caller stops checking until the next user turn
+        rather than pay for the failed call again), None when there was
+        nothing to do. API and connection errors raise, like any other call
+        inside the turn.
         """
         if not self.agentic or self.context_input < AUTO_COMPACT_INPUT_TOKENS:
+            return None
+        if len(cut_points(self.messages)) <= KEEP_RECENT_TURNS:
+            # Nothing older than the kept window: the summary would cover
+            # nothing. The trim is what buys the room — free and idempotent,
+            # and no failure latch is owed for a call that was never made.
+            self.messages = trim_tool_results(self.messages, KEEP_RECENT_ROUNDS)
             return None
         print(
             "\n"
@@ -423,7 +482,7 @@ class Agent:
         # after one failure the check is off until the next user turn.
         auto_compact_allowed = True
         # Agentic mode's housekeeping before anything looks at the trigger: the
-        # turns older than the kept window get their tool results swapped for
+        # units older than the kept window get their tool results swapped for
         # the placeholder — the raw payloads (a 1 MB read_file page, a test
         # run's output) are repaid on every request while their essence lives
         # in the kept turns' texts and the durable files.
@@ -437,6 +496,14 @@ class Agent:
             auto_compact_allowed = False
         self.messages.append({"role": "user", "content": user_text})
         while True:
+            # Agentic mode: a spent tool result is repaid on every request, and
+            # a live turn can run hundreds of round trips without a new user
+            # turn, so trim before every request, at the wider live window.
+            # This is the fallback the auto-compact leans on when its summary
+            # has nothing older than the kept window to cover, and it runs even
+            # after a failed compact has latched the summary off.
+            if self.agentic:
+                self.messages = trim_tool_results(self.messages, KEEP_RECENT_ROUNDS)
             # Agentic mode: every tool round trip widens the context, so
             # re-check before each request. A compaction here replaces the
             # history the current task lives in, so the model gets the fixed
@@ -453,7 +520,9 @@ class Agent:
             response = self.client.create_message(self.request_body(), printer)
             call_usage = response.get("usage") or Usage()
             turn_usage.add(call_usage)
-            self.context_input = call_usage.input
+            # The context figure is the endpoint's own accounting of the
+            # request: input plus the prompt-cache counts, its exact size.
+            self.context_input = call_usage.prompt_tokens
             content = response.get("content", [])
             stop_reason = response.get("stop_reason")
             # Append the full content (including thinking blocks) unchanged.
@@ -467,13 +536,15 @@ class Agent:
             # end), so each count that arrives with a completed call is printed
             # while the turn keeps going — a tool request continues it by
             # definition, and so does a cut-off reply an auto-continue will
-            # resume. The turn's last call stays unprinted: the footer owns it.
+            # resume. The context figure is the endpoint's exact count for
+            # the request this came with. The turn's last call stays
+            # unprinted: the footer owns it.
             if self.agentic and (
                 stop_reason == "tool_use" or (stop_reason == "max_tokens" and auto_continues < MAX_AUTO_CONTINUES)
             ):
                 print(
                     style.dim(
-                        f"  [context {format_tokens(call_usage.input)}, "
+                        f"  [context {format_tokens(self.context_input)}, "
                         f"{format_tokens(turn_usage.output)} output so far]"
                     )
                 )

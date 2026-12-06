@@ -176,6 +176,12 @@ class StreamAssembler:
         self.stop_reason = "end_turn"
         self.input_tokens = 0
         self.output_tokens = 0
+        # The prompt-cache counts sit outside input_tokens in the usage dicts
+        # but are part of the request's context (Usage.prompt_tokens sums
+        # them in). message_start carries them for the whole prompt; some
+        # servers also re-send them in message_delta, which wins when present.
+        self.cache_creation_tokens = 0
+        self.cache_read_tokens = 0
         self.done = False
 
     def feed(self, chunk: dict) -> None:
@@ -185,6 +191,8 @@ class StreamAssembler:
             self.model = message.get("model")
             usage = message.get("usage") or {}
             self.input_tokens = usage.get("input_tokens") or 0
+            self.cache_creation_tokens = usage.get("cache_creation_input_tokens") or 0
+            self.cache_read_tokens = usage.get("cache_read_input_tokens") or 0
         elif kind == "content_block_start":
             block = dict(chunk.get("content_block") or {})
             self.blocks[chunk.get("index", len(self.blocks))] = {
@@ -208,6 +216,10 @@ class StreamAssembler:
             self.output_tokens = usage.get("output_tokens") or self.output_tokens
             if usage.get("input_tokens"):
                 self.input_tokens = usage["input_tokens"]
+            if usage.get("cache_creation_input_tokens"):
+                self.cache_creation_tokens = usage["cache_creation_input_tokens"]
+            if usage.get("cache_read_input_tokens"):
+                self.cache_read_tokens = usage["cache_read_input_tokens"]
         elif kind == "message_stop":
             self.done = True
         elif kind == "error":
@@ -241,7 +253,12 @@ class StreamAssembler:
             "model": self.model,
             "content": content,
             "stop_reason": self.stop_reason,
-            "usage": Usage(input=self.input_tokens, output=self.output_tokens),
+            "usage": Usage(
+                input=self.input_tokens,
+                output=self.output_tokens,
+                cache_creation_input=self.cache_creation_tokens,
+                cache_read_input=self.cache_read_tokens,
+            ),
         }
 
     def _finish(self, state: dict) -> dict:

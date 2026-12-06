@@ -209,6 +209,8 @@ def from_ollama_response(response: dict) -> dict:
         "model": response.get("model"),
         "content": content,
         "stop_reason": stop_reason,
+        # Ollama reports no prompt-cache counts, so both cache fields stay 0
+        # and Usage.prompt_tokens degenerates to the plain prompt count.
         "usage": Usage(
             input=response.get("prompt_eval_count") or 0,
             output=response.get("eval_count") or 0,

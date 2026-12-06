@@ -14,14 +14,33 @@ OLLAMA_MODELS = ("glm-5.3", "glm-5.3-flash", "minimax-m3")
 
 @dataclass
 class Usage:
-    """Token counts, as returned by one API call or accumulated across calls."""
+    """Token counts, as returned by one API call or accumulated across calls.
+
+    The cache fields are Anthropic's prompt-cache counts — tokens written to
+    the cache and tokens served from it — which sit outside input_tokens but
+    are just as much part of the request; endpoints without a prompt cache
+    (Ollama) leave both at zero. prompt_tokens applies the Anthropic formula
+    for the request's exact context size over whichever counts it reports.
+    """
 
     input: int = 0
     output: int = 0
+    cache_creation_input: int = 0
+    cache_read_input: int = 0
+
+    @property
+    def prompt_tokens(self) -> int:
+        """The exact context size of the call: the Anthropic formula —
+        prompt_tokens = input_tokens + cache_creation_input_tokens +
+        cache_read_input_tokens. With no prompt cache in play this is just
+        the input count."""
+        return self.input + self.cache_creation_input + self.cache_read_input
 
     def add(self, other: "Usage") -> None:
         self.input += other.input
         self.output += other.output
+        self.cache_creation_input += other.cache_creation_input
+        self.cache_read_input += other.cache_read_input
 
 
 def format_tokens(count: int) -> str:

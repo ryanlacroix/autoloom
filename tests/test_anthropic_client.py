@@ -299,6 +299,47 @@ class StreamAssemblerTest(unittest.TestCase):
         self.assertEqual(assembler.message()["stop_reason"], "end_turn")
         self.assertEqual(assembler.message()["usage"], Usage(input=3, output=0))
 
+    def test_cache_tokens_are_counted_into_the_usage(self) -> None:
+        # message_start carries the whole accounting — input plus the
+        # prompt-cache creation and read counts — and a later message_delta
+        # may re-send a cache count, which then wins (the same way a delta
+        # input_tokens overrides the start's).
+        chunks = [
+            {
+                "type": "message_start",
+                "message": {
+                    "model": "m",
+                    "usage": {
+                        "input_tokens": 100,
+                        "cache_creation_input_tokens": 4_000,
+                        "cache_read_input_tokens": 12_000,
+                        "output_tokens": 1,
+                    },
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 7, "cache_read_input_tokens": 4_000},
+            },
+            {"type": "message_stop"},
+        ]
+        assembler, _ = self.feed(chunks)
+        usage = assembler.message()["usage"]
+        self.assertEqual(usage.input, 100)
+        self.assertEqual(usage.cache_creation_input, 4_000)
+        self.assertEqual(usage.cache_read_input, 4_000)  # the delta's count won
+        self.assertEqual(usage.output, 7)
+        # The Anthropic formula: input + cache creation + cache read.
+        self.assertEqual(usage.prompt_tokens, 100 + 4_000 + 4_000)
+
+    def test_prompt_tokens_is_the_input_count_without_a_prompt_cache(self) -> None:
+        # Endpoints without a prompt cache (Ollama) leave both cache fields
+        # at zero, and the formula degenerates to the plain input count.
+        self.assertEqual(Usage(input=1_234, output=56).prompt_tokens, 1_234)
+
     def test_text_in_a_block_start_is_shown_and_kept(self) -> None:
         chunks = [
             {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "pre"}},

@@ -1,5 +1,6 @@
 """Tests for core.agent: the turn loop, the mode notes, tool dispatch, and redaction."""
 
+import copy
 import io
 import unittest
 from contextlib import redirect_stdout
@@ -9,10 +10,12 @@ from api.http_client import APIError
 from api.models import Usage, format_tokens
 from core.agent import (
     AUTO_COMPACT_INPUT_TOKENS,
+    KEEP_RECENT_ROUNDS,
     KEEP_RECENT_TURNS,
     MAX_TOKENS,
     Agent,
     cut_off_reason,
+    cut_points,
     trim_tool_results,
     turn_starts,
 )
@@ -38,7 +41,10 @@ class FakeClient:
         self.bodies = []  # every request body create_message was given
 
     def create_message(self, body: dict, printer) -> dict:
-        self.bodies.append(body)
+        # Recorded as a snapshot: a real client serializes the body as it
+        # sends, and the live history keeps growing afterwards — the recorded
+        # body must stay the one that went out.
+        self.bodies.append(copy.deepcopy(body))
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -104,16 +110,21 @@ class AgentTurnTest(WorkspaceTest):
                     "stop_reason": "tool_use",
                     "usage": Usage(10_000, 50),
                 },
-                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn", "usage": Usage(12_340, 890)},
+                {
+                    "content": [{"type": "text", "text": "done"}],
+                    "stop_reason": "end_turn",
+                    "usage": Usage(10_000, 890, cache_read_input=2_340),
+                },
             ]
         )
         with redirect_stdout(io.StringIO()) as out:
             agent.send("list the root")
-        # The context is the newest call's prompt — the widest request so far —
-        # not the turn's calls added up (22,340 here). The output count is the
-        # opposite: the whole turn's output (50 + 890), as it always was.
+        # The context is the newest call's exact size by the Anthropic formula
+        # — input plus the prompt-cache counts (10,000 + 2,340 here), the
+        # widest request of the turn — not the turn's calls added up. The
+        # output count is the opposite: the whole turn's output (50 + 890),
+        # as it always was.
         self.assertIn("[context 12.3k, 940 output]", out.getvalue())
-        self.assertNotIn("22,340", out.getvalue())
         self.assertEqual(agent.context_input, 12_340)
 
     def test_counts_of_a_thousand_and_up_render_the_k_form(self) -> None:
@@ -124,13 +135,14 @@ class AgentTurnTest(WorkspaceTest):
                     "stop_reason": "tool_use",
                     "usage": Usage(10_000, 350),
                 },
-                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn", "usage": Usage(12_340, 890)},
+                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn", "usage": Usage(10_000, 890, cache_read_input=2_340)},
             ]
         )
         with redirect_stdout(io.StringIO()) as out:
             agent.send("list the root")
-        # Once a count passes 1,000 the footer scales it (turn output 350 + 890)
-        # and shows neither the comma form nor an approximation mark.
+        # Once a count passes 1,000 the footer scales it: the exact context
+        # (10,000 input + 2,340 cache read) and the turn output (350 + 890),
+        # with neither the comma form nor an approximation mark.
         self.assertIn("[context 12.3k, 1.2k output]", out.getvalue())
         self.assertNotIn("1,240", out.getvalue())
         self.assertNotIn("~", out.getvalue())
@@ -145,13 +157,16 @@ class AgentTurnTest(WorkspaceTest):
                     "stop_reason": "tool_use",
                     "usage": Usage(143_000, 50),
                 },
-                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn", "usage": Usage(144_100, 890)},
+                {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn", "usage": Usage(141_700, 890, cache_read_input=2_400)},
             ],
             agentic=True,
         )
         with redirect_stdout(io.StringIO()) as out:
             agent.send("list the root")
         text = out.getvalue()
+        # Each figure is the endpoint's exact count for the request it rode
+        # with — the last one including its cache reads (141,700 + 2,400) —
+        # and the turn-end footer still comes last.
         self.assertIn("[context 143k, 50 output so far]", text)
         self.assertIn("[context 144.1k, 940 output]", text)
 
@@ -638,17 +653,53 @@ class TrimToolResultsTest(unittest.TestCase):
         self.assertEqual(trim_tool_results([], 2), [])
 
 
+class CutPointsTest(unittest.TestCase):
+    """agent.cut_points: the boundaries a trim or compaction may cut at —
+    plain-text user turns plus the start of every tool round trip, so the
+    assistant's tool_use and its tool_result stay paired wherever the cut
+    lands, and one long agentic turn is trimmable at all."""
+
+    LIVE = [
+        {"role": "user", "content": "task"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "a", "name": "list_directory", "input": {"path": "."}}],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "out"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "reading on"},
+                {"type": "tool_use", "id": "b", "name": "read_file", "input": {"path": "x"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b", "content": "page"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+    ]
+
+    def test_round_trip_starts_are_cut_points(self) -> None:
+        self.assertEqual(turn_starts(self.LIVE), [0])  # one user turn for the whole live stretch
+        self.assertEqual(cut_points(self.LIVE), [0, 1, 3])  # the round trips cut it into units
+        self.assertEqual(cut_points([]), [])
+
+    def test_a_text_only_history_has_only_its_turn_starts(self) -> None:
+        self.assertEqual(cut_points(TrimToolResultsTest.HISTORY), turn_starts(TrimToolResultsTest.HISTORY))
+
+
 class AgentAutoCompactTest(WorkspaceTest):
     """The auto-compact: agentic mode's automatic /compact.
 
-    Past AUTO_COMPACT_INPUT_TOKENS input tokens the between-turns trim has
-    already run, and the history older than the kept turns is replaced with
-    the model's own summary (the same tool-free hybrid call /compact makes)
+    Past AUTO_COMPACT_INPUT_TOKENS input tokens the between-requests trim has
+    already run, and the history older than the kept units (user turns and,
+    since cut_points, live turn's tool round trips) is replaced with the
+    model's own summary (the same tool-free hybrid call /compact makes)
     before the next request, the kept tail riding along verbatim — the turn
     carries on mid-task with the fixed resume note, at a turn's start with the
-    new message itself as the instruction. A failed attempt (or a compaction
-    with nothing older than the kept turns) leaves the history unchanged and
-    is not retried within the turn. Without --agentic nothing happens.
+    new message itself as the instruction. With nothing older than the kept
+    units to summarize there is no call at all: the trim is the fallback and
+    the check stays armed for later in the turn. A genuinely failed summary
+    leaves the history unchanged and is not retried within the turn. Without
+    --agentic nothing happens.
     """
 
     def make_history(self, turns: int, results: bool = False) -> list:
@@ -698,7 +749,7 @@ class AgentAutoCompactTest(WorkspaceTest):
     def test_mid_turn_compaction_resumes_with_the_fixed_note(self) -> None:
         agent = self.make_agent(
             [
-                {  # the tool call whose result pushes the context over the line
+                {  # the live turn's first round trip
                     "content": [{"type": "tool_use", "id": "live1", "name": "list_directory", "input": {"path": "."}}],
                     "stop_reason": "tool_use",
                     "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_000, 10),
@@ -723,8 +774,10 @@ class AgentAutoCompactTest(WorkspaceTest):
         text = out.getvalue()
         self.assertIn("compacting automatically", text)
         # The between-turns trim ran first (turn 1 sits outside the kept
-        # window), the summary replaced turns 1-2, and the tail kept turn 3
-        # (its stale result trimmed) and the live turn 4 (its result intact).
+        # window), the live turn's round trips count as cut units, so the
+        # summary replaced the three earlier turns at once, and the kept tail
+        # is the live turn itself: the task message plus the round trip that
+        # crossed the line, its fresh result still raw.
         expected_prefix = [
             initial[0],
             initial[1],
@@ -735,14 +788,11 @@ class AgentAutoCompactTest(WorkspaceTest):
             initial[3],
             initial[4],
             initial[5],
-        ]
-        expected_tail = [
             initial[6],
             initial[7],
-            {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "t3", "content": TOOL_RESULT_TRIMMED_NOTE}],
-            },
+            initial[8],
+        ]
+        expected_tail = [
             {"role": "user", "content": "do the long task"},
             {
                 "role": "assistant",
@@ -754,7 +804,8 @@ class AgentAutoCompactTest(WorkspaceTest):
             agent.messages,
             [{"role": "user", "content": COMPACT_SUMMARY_NOTE + "the task, its state, and what remains"}]
             + expected_tail
-            + [{"role": "user", "content": AUTO_COMPACT_RESUME_MESSAGE}],
+            + [{"role": "user", "content": AUTO_COMPACT_RESUME_MESSAGE}]
+            + [{"role": "assistant", "content": [{"type": "text", "text": "carried on"}]}],
         )
         # ...and the compact call itself carried prefix + note + trimmed tail,
         # with no tool definitions.
@@ -764,7 +815,8 @@ class AgentAutoCompactTest(WorkspaceTest):
             expected_prefix + [{"role": "user", "content": COMPACT_NOTE + COMPACT_TAIL_NOTE}] + expected_tail,
         )
         # The turn footer reports the whole turn, compaction included; the
-        # session totals count every call exactly once.
+        # context figure is the last call's exact count, and the session
+        # totals count every call exactly once.
         self.assertIn("[context 3.4k, 960 output]", text)
         self.assertEqual(
             agent.session_usage.input,
@@ -817,7 +869,7 @@ class AgentAutoCompactTest(WorkspaceTest):
     def test_a_failed_attempt_leaves_the_history_and_quits_retrying(self) -> None:
         agent = self.make_agent(
             [
-                {  # the tool call that crosses the line
+                {  # the live turn's first round trip
                     "content": [{"type": "tool_use", "id": "live1", "name": "list_directory", "input": {"path": "."}}],
                     "stop_reason": "tool_use",
                     "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_000, 10),
@@ -858,6 +910,189 @@ class AgentAutoCompactTest(WorkspaceTest):
         )
         self.assertNotIn(AUTO_COMPACT_RESUME_MESSAGE, [m["content"] for m in agent.messages])
         self.assertEqual(agent.session_usage.input, AUTO_COMPACT_INPUT_TOKENS + 1_000)
+
+    def test_a_single_live_turn_still_compacts_mid_turn(self) -> None:
+        # The bug this whole change answers: one long unattended agentic turn
+        # is a single user turn, so the old turn-only boundary said "nothing
+        # older than the kept turns to summarize", latched the check off, and
+        # let the context run unbounded past the line. The round trips are cut
+        # points now, so the same turn compacts against them and carries on.
+        agent = self.make_agent(
+            [
+                {  # the first round trip of the one long turn
+                    "content": [{"type": "tool_use", "id": "live1", "name": "list_directory", "input": {"path": "."}}],
+                    "stop_reason": "tool_use",
+                    "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_000, 10),
+                },
+                {  # the second: the summary still has nothing to cover, so the
+                    # request went out unchanged and the check stayed armed
+                    "content": [{"type": "tool_use", "id": "live2", "name": "list_directory", "input": {"path": "."}}],
+                    "stop_reason": "tool_use",
+                    "usage": Usage(AUTO_COMPACT_INPUT_TOKENS + 1_100, 10),
+                },
+                {  # the summary call, spent at the crossing the live turn finally offers
+                    "content": [{"type": "text", "text": "the task, its state, and what remains"}],
+                    "stop_reason": "end_turn",
+                    "usage": Usage(2_000, 900),
+                },
+                {  # the turn carries on past the summary-sized context
+                    "content": [{"type": "text", "text": "carried on"}],
+                    "stop_reason": "end_turn",
+                    "usage": Usage(3_400, 50),
+                },
+            ],
+            agentic=True,
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("do the one long task")
+        text = out.getvalue()
+        self.assertIn("compacting automatically", text)
+        self.assertNotIn("nothing older than the kept turns", text)  # never reached the summary call blind
+        # The first crossing had no cut to make: the fallback was silent, the
+        # request carried the history unchanged, and nothing latched.
+        self.assertEqual(
+            agent.client.bodies[1]["messages"],
+            [
+                {"role": "user", "content": "do the one long task"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "live1", "name": "list_directory", "input": {"path": "."}}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live1", "content": "(empty directory)"}]},
+            ],
+        )
+        # The second crossing: the boundary lands at the live turn's start, so
+        # the summary covers the task and the kept tail is the two round trips,
+        # the older one's result already placeholdered by the hybrid's tail trim.
+        self.assertEqual(
+            agent.client.bodies[2]["messages"],
+            [{"role": "user", "content": "do the one long task"}]
+            + [{"role": "user", "content": COMPACT_NOTE + COMPACT_TAIL_NOTE}]
+            + [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "live1", "name": "list_directory", "input": {"path": "."}}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live1", "content": TOOL_RESULT_TRIMMED_NOTE}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "live2", "name": "list_directory", "input": {"path": "."}}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live2", "content": "(empty directory)"}]},
+            ],
+        )
+        self.assertEqual(
+            agent.messages,
+            [{"role": "user", "content": COMPACT_SUMMARY_NOTE + "the task, its state, and what remains"}]
+            + [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "live1", "name": "list_directory", "input": {"path": "."}}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live1", "content": TOOL_RESULT_TRIMMED_NOTE}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "live2", "name": "list_directory", "input": {"path": "."}}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live2", "content": "(empty directory)"}]},
+            ]
+            + [{"role": "user", "content": AUTO_COMPACT_RESUME_MESSAGE}]
+            + [{"role": "assistant", "content": [{"type": "text", "text": "carried on"}]}],
+        )
+        self.assertIn("[context 3.4k, 970 output]", text)
+        self.assertEqual(
+            agent.session_usage.input,
+            (AUTO_COMPACT_INPUT_TOKENS + 1_000) + (AUTO_COMPACT_INPUT_TOKENS + 1_100) + 2_000 + 3_400,
+        )
+
+    def test_nothing_to_summarize_stays_silent_and_armed(self) -> None:
+        # A crossing with no cut to make costs nothing and prints nothing — the
+        # old code spent the check, printed the note, and latched off until the
+        # next user turn, which an unattended run may never reach.
+        agent = self.make_agent(
+            [{  # spent only once the live turn offers a boundary
+                "content": [{"type": "text", "text": "the task and its state"}],
+                "stop_reason": "end_turn",
+            }],
+            agentic=True,
+        )
+        live = [
+            {"role": "user", "content": "do the long task"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "live1", "name": "list_directory", "input": {"path": "."}}],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live1", "content": "(empty directory)"}]},
+        ]
+        agent.messages = [dict(m) for m in live]
+        agent.context_input = AUTO_COMPACT_INPUT_TOKENS
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(agent.maybe_auto_compact(Usage()))  # nothing older than the kept units
+        self.assertEqual(agent.messages, live)  # nothing changed
+        self.assertEqual(out.getvalue(), "")  # no warning, no note
+        self.assertEqual(agent.client.bodies, [])  # no summary call was spent
+        self.assertEqual(agent.context_input, AUTO_COMPACT_INPUT_TOKENS)  # the line stays crossed
+        # One round trip later the same crossed line compacts for real: the
+        # check never latched off within the turn.
+        agent.messages.append(
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "live2", "name": "list_directory", "input": {"path": "."}}],
+            }
+        )
+        agent.messages.append(
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live2", "content": "(still empty)"}]}
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(agent.maybe_auto_compact(Usage()))
+        self.assertIn("compacting automatically", out.getvalue())
+        # The cut lands at the live turn's start: the summary replaces the task,
+        # and the kept tail is the two round trips, the older one's result
+        # retired by the hybrid's tail trim.
+        self.assertEqual(
+            agent.messages,
+            [{"role": "user", "content": COMPACT_SUMMARY_NOTE + "the task and its state"}]
+            + [
+                live[1],
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live1", "content": TOOL_RESULT_TRIMMED_NOTE}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "live2", "name": "list_directory", "input": {"path": "."}}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "live2", "content": "(still empty)"}]},
+            ],
+        )
+        self.assertEqual(agent.context_input, 0)  # the next request re-measures
+
+    def test_the_trim_runs_before_every_request_of_a_live_turn(self) -> None:
+        # The between-turns trim runs once at a turn's start; inside one long
+        # agentic turn only the per-request trim can retire a spent result, so
+        # a round trip's payload stops being repaid one window behind, not
+        # only when the turn finally ends.
+        agent = self.make_agent(
+            [
+                {"content": [{"type": "tool_use", "id": "r1", "name": "list_directory", "input": {"path": "."}}], "stop_reason": "tool_use", "usage": Usage(10_000, 10)},
+                {"content": [{"type": "tool_use", "id": "r2", "name": "list_directory", "input": {"path": "."}}], "stop_reason": "tool_use", "usage": Usage(10_100, 10)},
+                {"content": [{"type": "tool_use", "id": "r3", "name": "list_directory", "input": {"path": "."}}], "stop_reason": "tool_use", "usage": Usage(10_200, 10)},
+                {"content": [{"type": "text", "text": "all read"}], "stop_reason": "end_turn", "usage": Usage(10_300, 20)},
+            ],
+            agentic=True,
+        )
+        agent.messages = self.make_history(1, results=True)  # one earlier completed turn
+        with redirect_stdout(io.StringIO()) as out:
+            agent.send("sweep the tree")
+        self.assertNotIn("compacting", out.getvalue())  # the small context never triggers one
+        self.assertEqual(len(agent.client.bodies), 4)
+        # The completed turn's result rode along raw while the live turn was
+        # too young to trim it...
+        self.assertEqual(agent.client.bodies[0]["messages"][2]["content"][0]["content"], "result 1")
+        self.assertEqual(agent.client.bodies[2]["messages"][2]["content"][0]["content"], "result 1")
+        # ...but by the fourth request the live turn was four round trips
+        # wide, so the trim retired it; the kept window's results stay raw.
+        self.assertEqual(agent.client.bodies[3]["messages"][2]["content"][0]["content"], TOOL_RESULT_TRIMMED_NOTE)
+        self.assertEqual(agent.client.bodies[3]["messages"][5]["content"][0]["content"], "(empty directory)")
+        self.assertEqual(agent.client.bodies[3]["messages"][7]["content"][0]["content"], "(empty directory)")
+        self.assertEqual(agent.client.bodies[3]["messages"][9]["content"][0]["content"], "(empty directory)")
 
     def test_interactive_mode_is_unchanged(self) -> None:
         # No --agentic: the same oversized context triggers nothing.

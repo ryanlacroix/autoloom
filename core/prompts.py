@@ -46,22 +46,28 @@ AGENTIC_COMMAND_APPROVAL_RULE = (
 )
 
 
-# The stop word --drive ends its driving on and --agentic-long answers with a
-# /reset and a continue instruction; one definition, because loom.py's
-# reply_is_done watches for exactly this word (as the reply's last line) in
-# both flows.
+# The two announcements an --agentic-long reply can end with, and the word
+# --drive ends its driving on: loom.py's reply_is_done and reply_is_plan_complete
+# watch for them as the reply's last non-empty line. DONE means "this stretch of
+# work is finished" — the harness answers it with a /reset and a continue;
+# PLAN_COMPLETE means "the whole plan is finished" — the harness stops the
+# continuous run and returns the prompt.
 DRIVE_DONE_WORD = "DONE"
+PLAN_COMPLETE_WORD = "PLAN_COMPLETE"
 
 # Spliced only into an --agentic-long prompt (system_prompt's agentic_long
-# flag): how the model announces the whole plan is complete. The harness reads
-# exactly this word off the reply's last line and answers it with a /reset plus
-# the continue message, so the rule says when to spend the word. It joins the
-# working-method bullets, leaving the agentic prompt otherwise unchanged.
+# flag): how the model announces its progress and its finish — the two words
+# above. The harness reads exactly them off the reply's last line and answers
+# DONE with a reset-and-continue and PLAN_COMPLETE with a stop, so the rule
+# says when to spend each word. It joins the working-method bullets, leaving
+# the agentic prompt otherwise unchanged.
 DONE_ANNOUNCE_RULE = (
-    f"- When the whole plan is complete, end your final reply with the single word "
-    f"{DRIVE_DONE_WORD} as its last line: the harness reads that word, clears the "
-    "conversation, and asks you to continue implementing the plan. Use it only when "
-    "every step of the plan is genuinely finished."
+    f"- End a reply with the single word {DRIVE_DONE_WORD} as its last line when you "
+    f"have finished the current stretch of work: the harness reads that word, clears "
+    "the conversation, and asks you to continue implementing the plan. When the whole "
+    f"plan is genuinely complete, end your final reply with the single word "
+    f"{PLAN_COMPLETE_WORD} as its last line instead: the harness then stops the "
+    "continuous run and returns control to the user."
 )
 
 

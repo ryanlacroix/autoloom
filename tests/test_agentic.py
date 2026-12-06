@@ -23,7 +23,14 @@ from unittest import mock
 
 import tests.util  # noqa: F401  turns colors off, so printed text is plain
 
-from loom import LOG_FILE, log_turn_summary, main, make_approver, run_agentic_long
+from loom import (
+    LOG_FILE,
+    log_turn_summary,
+    main,
+    make_approver,
+    reply_is_plan_complete,
+    run_agentic_long,
+)
 
 from api.http_client import APIError
 from core.agent import Agent
@@ -36,6 +43,7 @@ from core.prompts import (
     CONTINUE_MESSAGE,
     DONE_ANNOUNCE_RULE,
     DRIVE_DONE_WORD,
+    PLAN_COMPLETE_WORD,
     SCREENSHOT_TOOL_BULLET,
     SYSTEM_PROMPT,
     USER_APPROVAL_RULE,
@@ -391,13 +399,41 @@ class AgenticLongPromptTest(unittest.TestCase):
         # rule: no line break, or the assembly would misalign the section.
         self.assertTrue(DONE_ANNOUNCE_RULE.startswith("- "))
         self.assertNotIn("\n", DONE_ANNOUNCE_RULE)
-        # ...and it names the word reply_is_done watches for.
+        # ...and it names both words the harness watches for off the reply's
+        # last line: DONE (reset and continue) and PLAN_COMPLETE (stop).
         self.assertIn(f" {DRIVE_DONE_WORD} ", f" {DONE_ANNOUNCE_RULE} ")
+        self.assertIn(f" {PLAN_COMPLETE_WORD} ", f" {DONE_ANNOUNCE_RULE} ")
 
     def test_the_reset_and_continue_note_is_not_in_any_prompt(self) -> None:
         # The continue message travels in a message after the /reset, never in
         # the system prompt — the prompt describes the session's capabilities.
         self.assertNotIn(AGENTIC_LONG_CONTINUE_NOTE, system_prompt(agentic=True, agentic_long=True))
+
+
+class PlanCompleteWordTest(unittest.TestCase):
+    """reply_is_plan_complete: PLAN_COMPLETE as the reply's last line, and only
+    that — the same forgiving shape reply_is_done uses for DONE."""
+
+    def test_the_word_alone_as_the_last_line_matches(self) -> None:
+        for reply in (
+            "All done.\nPLAN_COMPLETE",
+            "PLAN_COMPLETE",
+            "plan_complete",  # case is forgiven, like DONE's
+            "PLAN_COMPLETE.",  # trailing punctuation is forgiven
+            "the work is finished\n\nPLAN_COMPLETE\n",  # blank tail lines are skipped
+        ):
+            with self.subTest(reply=reply):
+                self.assertTrue(reply_is_plan_complete(reply))
+
+    def test_any_other_ending_does_not(self) -> None:
+        for reply in (
+            "",
+            "PLAN_COMPLETE is a word I know",  # mentioned, not announced
+            "All set.\nDONE",  # DONE's meaning, not this word's
+            "progress made",
+        ):
+            with self.subTest(reply=reply):
+                self.assertFalse(reply_is_plan_complete(reply))
 
 
 class AgenticLongFlagTest(unittest.TestCase):
@@ -477,6 +513,9 @@ class AgenticLongLoopTest(WorkspaceTest):
 
     def done(self, text="All set.") -> dict:
         return {"content": [{"type": "text", "text": f"{text}\nDONE"}], "stop_reason": "end_turn"}
+
+    def complete(self, text="The whole plan is finished.") -> dict:
+        return {"content": [{"type": "text", "text": f"{text}\nPLAN_COMPLETE"}], "stop_reason": "end_turn"}
 
     def plain(self, text="progress made") -> dict:
         return {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
@@ -581,6 +620,47 @@ class AgenticLongLoopTest(WorkspaceTest):
         self.assertEqual(len(client.bodies), 2)
         self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant"])
         self.assertEqual(agent.messages[0]["content"], AGENTIC_LONG_CONTINUE_NOTE)
+
+    def test_plan_complete_stops_the_run_without_resetting(self) -> None:
+        # The model's own finish signal: the loop returns without a /reset or a
+        # continue — the history the turn left is intact and no further request
+        # is made.
+        client, agent, session = self.make([self.complete()], agentic=True)
+        with redirect_stdout(io.StringIO()) as out, mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            before = list(agent.messages)
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        self.assertEqual(agent.messages, before)
+        self.assertEqual(len(client.bodies), 1)
+        self.assertIn("the whole plan complete", out.getvalue())
+
+    def test_done_continues_then_plan_complete_stops(self) -> None:
+        # The two words keep their separate meanings in one run: the first DONE
+        # costs one reset-and-continue, and the PLAN_COMPLETE reply that
+        # follows ends the loop with that turn's history in place.
+        client, agent, session = self.make([self.done("stretch done"), self.complete()], agentic=True)
+        with redirect_stdout(io.StringIO()) as out, mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        self.assertEqual(len(client.bodies), 3)
+        self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant"])
+        self.assertEqual(
+            agent.messages[1]["content"][0]["text"], "The whole plan is finished.\nPLAN_COMPLETE"
+        )
+        self.assertIn("clearing the conversation", out.getvalue())
+        self.assertIn("the whole plan complete", out.getvalue())
+
+    def test_plan_complete_is_checked_before_the_budget(self) -> None:
+        # The completion check leads the loop: with the budget spent too, the
+        # completion note is the one printed and the budget note never is.
+        client, agent, session = self.make([self.complete()], agentic=True)
+        with redirect_stdout(io.StringIO()) as out, mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            run_agentic_long(
+                session, mock.Mock(), self.root, commands_enabled=False, deadline=time.monotonic() - 1
+            )
+        self.assertIn("the whole plan complete", out.getvalue())
+        self.assertNotIn("budget spent", out.getvalue())
 
 
 class LogTest(WorkspaceTest):

@@ -140,15 +140,17 @@ and its state lives in files, not in the conversation:
   compacted conversation after a failure; what the rollback guarantees is the
   durable state.
 - `--agentic-long` (implies `--agentic`) keeps the prompt loop but answers its
-  own completion: when a reply ends with the single word `DONE` — the word its
-  prompt teaches the model to end a finished plan with — the harness clears the
-  conversation (a `/reset`) and submits the continue message (the continue-plan
-  frame with the saved plan quoted back when one exists, a bare continue note
-  when nothing was saved), telling the model to keep implementing the plan,
-  and loops for every further `DONE` the same way. Each of those auto-turns
-  rolls back on an interrupt or API error like any other, dropping back to the
-  prompt. It contradicts `--drive` (which never reaches a prompt) and is
-  refused alongside `--talk`.
+  own progress reports: when a reply ends with the single word `DONE` — the
+  word its prompt teaches the model to end a finished stretch of work with —
+  the harness clears the conversation (a `/reset`) and submits the continue
+  message (the continue-plan frame with the saved plan quoted back when one
+  exists, a bare continue note when nothing was saved), telling the model to
+  keep implementing the plan, and loops for every further `DONE` the same way.
+  A reply ending with `PLAN_COMPLETE` is the model's own finish signal: the
+  harness stops the continuous run right there — no reset, no continue — and
+  the prompt returns. Each of the auto-turns rolls back on an interrupt or API
+  error like any other. It contradicts `--drive` (which never reaches a
+  prompt) and is refused alongside `--talk`.
 - `--hours HOURS` (a positive, finite number; requires `--agentic-long`) bounds
   that loop by time: for `HOURS` hours from startup every `DONE` is answered;
   once the budget is spent the run continues only until the model's next `DONE`

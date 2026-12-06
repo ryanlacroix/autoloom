@@ -76,7 +76,10 @@ continues only until the model's next DONE declaration, after which the
 harness stops telling the model to continue and the prompt returns. Every
 completed turn's summary — its final reply, timestamped — is appended to
 .loom-temp/log.txt, a file the model can neither read nor write, so the
-record of what each turn did outlives the loop's resets.
+record of what each turn did outlives the loop's resets. The model can also
+end the run itself: a reply whose last line is PLAN_COMPLETE tells the
+harness the whole plan is finished, and the continuous run stops there —
+DONE keeps its reset-and-continue meaning for the stretches in between.
 
 Auth: the harness reads every secret, and its own configuration, from config/ —
 a directory inside this repo that is in .gitignore and invisible to the model
@@ -113,6 +116,7 @@ from core.prompts import (
     CONTINUE_MESSAGE,
     DRIVE_DONE_WORD,
     DRIVE_NOTE,
+    PLAN_COMPLETE_WORD,
     continue_plan_note,
     system_prompt,
 )
@@ -424,6 +428,17 @@ def reply_is_done(reply: str) -> bool:
     return bool(non_empty) and non_empty[-1].rstrip(" .!").casefold() == DRIVE_DONE_WORD.casefold()
 
 
+def reply_is_plan_complete(reply: str) -> bool:
+    """The --agentic-long finish signal: the reply's last non-empty line is the
+    PLAN_COMPLETE word alone (the same forgiving shape reply_is_done uses),
+    which is how DONE_ANNOUNCE_RULE asks the model to end the final reply of a
+    finished plan. Unlike DONE — whose answer is a /reset and a continue — this
+    word ends the continuous run and returns the prompt."""
+    lines = [line.strip() for line in reply.split("\n")]
+    non_empty = [line for line in lines if line]
+    return bool(non_empty) and non_empty[-1].rstrip(" .!").casefold() == PLAN_COMPLETE_WORD.casefold()
+
+
 @command("/help")
 def cmd_help(session, args, line):
     """show this list of commands"""
@@ -714,8 +729,23 @@ def run_agentic_long(
     unanswered — no reset, no continue — and the loop returns to the prompt.
     The check never lands inside a turn, so the run always drains to its next
     declared DONE before the auto-continuing stops. None means no budget.
+
+    A reply ending with PLAN_COMPLETE ends the run outright: the newest reply
+    is checked for it before anything else, so the loop returns without
+    resetting or continuing and the prompt returns — the model's own signal
+    that the whole plan is finished (DONE_ANNOUNCE_RULE), not a harness limit.
     """
-    while reply_is_done(session.agent.last_reply_text()):
+    while True:
+        reply = session.agent.last_reply_text()
+        if reply_is_plan_complete(reply):
+            print(
+                style.dim(
+                    "  [the model reports the whole plan complete: the continuous run stops; the prompt returns]"
+                )
+            )
+            return
+        if not reply_is_done(reply):
+            return
         if deadline is not None and time.monotonic() >= deadline:
             print(
                 style.dim(
@@ -781,7 +811,9 @@ def main() -> None:
         "automatic compaction — plus one loop: when the model's reply ends with the single word "
         f"{DRIVE_DONE_WORD} (its announced done), the harness clears the conversation (a /reset) "
         "and submits a fixed message telling the model to continue implementing the plan — the "
-        "saved plan quoted back when one exists — instead of waiting at the prompt",
+        "saved plan quoted back when one exists — instead of waiting at the prompt; a reply "
+        f"ending with {PLAN_COMPLETE_WORD} (the whole plan is finished) stops the loop and "
+        "returns the prompt",
     )
     parser.add_argument(
         "--hours",
@@ -1156,7 +1188,9 @@ def main() -> None:
             style.warning(
                 "Agentic-long mode: every reply that ends with the single word DONE is answered "
                 "with a /reset and a fixed continue message (the saved plan quoted back when one "
-                "exists), so the model keeps implementing the plan without anyone at the prompt."
+                "exists), so the model keeps implementing the plan without anyone at the prompt; "
+                "a reply ending with the single word PLAN_COMPLETE stops the continuous run and "
+                "returns the prompt."
             )
         )
     if args.agentic_long and args.hours is not None:

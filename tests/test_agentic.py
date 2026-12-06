@@ -13,6 +13,7 @@ prints), and that a reply the output limit cut off is resumed with the exact
 """
 
 import io
+import re
 import tempfile
 import time
 import unittest
@@ -22,10 +23,11 @@ from unittest import mock
 
 import tests.util  # noqa: F401  turns colors off, so printed text is plain
 
-from loom import main, make_approver, run_agentic_long
+from loom import LOG_FILE, log_turn_summary, main, make_approver, run_agentic_long
 
 from api.http_client import APIError
 from core.agent import Agent
+from core.workspace import ToolError
 from core.prompts import (
     AGENTIC_APPROVAL_RULE,
     AGENTIC_COMMAND_APPROVAL_RULE,
@@ -579,6 +581,95 @@ class AgenticLongLoopTest(WorkspaceTest):
         self.assertEqual(len(client.bodies), 2)
         self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant"])
         self.assertEqual(agent.messages[0]["content"], AGENTIC_LONG_CONTINUE_NOTE)
+
+
+class LogTest(WorkspaceTest):
+    """--agentic-long's turn log: .loom-temp/log.txt, timestamped, never fatal.
+
+    The log is the user's record of what each completed turn ended with —
+    appended after every successful turn (the prompt loop's and each
+    auto-continue's), so it outlives the loop's /reset, and it is blocked from
+    the model like the paste buffer.
+    """
+
+    def make(self, responses: list, **kwargs):
+        client = FakeClient(responses)
+        return client, Agent(client, self.ws, model="test-model", **kwargs)
+
+    def text_reply(self, text: str) -> dict:
+        return {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
+
+    def test_a_turn_summary_is_logged_under_a_timestamp(self) -> None:
+        # The entry is the reply's text under a local-time stamp line; the
+        # directory is created when it does not exist yet.
+        temp = self.root / "temp"
+        _, agent = self.make([self.text_reply("Fixed the bug and ran the tests.")])
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", temp):
+            agent.send("go")
+            log_turn_summary(agent)
+        log = (temp / "log.txt").read_text(encoding="utf-8")
+        self.assertRegex(log, r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\n")
+        self.assertIn("Fixed the bug and ran the tests.", log)
+
+    def test_each_logged_turn_appends_another_entry(self) -> None:
+        # Nothing is overwritten: every completed turn adds its own entry.
+        temp = self.root / "temp"
+        _, agent = self.make([self.text_reply("first turn"), self.text_reply("second turn")])
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", temp):
+            agent.send("one")
+            log_turn_summary(agent)
+            agent.send("two")
+            log_turn_summary(agent)
+        log = (temp / "log.txt").read_text(encoding="utf-8")
+        self.assertIn("first turn", log)
+        self.assertIn("second turn", log)
+        # One timestamp line per entry: appends, never overwrites.
+        self.assertEqual(len(re.findall(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]$", log, re.M)), 2)
+
+    def test_an_empty_reply_logs_nothing(self) -> None:
+        # A reply with no text (a cut-off that left only thinking) has no
+        # summary worth logging: no entry, no file.
+        temp = self.root / "temp"
+        _, agent = self.make([{"content": [{"type": "thinking", "thinking": "hmm"}], "stop_reason": "end_turn"}])
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", temp):
+            agent.send("go")
+            log_turn_summary(agent)
+        self.assertFalse((temp / "log.txt").exists())
+
+    def test_a_failing_log_write_is_reported_not_fatal(self) -> None:
+        # The log is for the user, the run is the point: a TEMP_DIR path that
+        # cannot be created (an existing file) prints a note and raises nothing.
+        blocker = self.root / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        _, agent = self.make([self.text_reply("done with it")])
+        with redirect_stdout(io.StringIO()) as out, mock.patch("loom.TEMP_DIR", blocker):
+            agent.send("go")
+            log_turn_summary(agent)  # must not raise
+        self.assertIn("could not log the turn summary", out.getvalue())
+
+    def test_the_loop_logs_every_auto_turns_summary(self) -> None:
+        # run_agentic_long logs each auto-turn's reply before the next
+        # iteration's /reset could clear it; the triggering turn's summary is
+        # the prompt loop's job (it is not logged here).
+        temp = self.root / "temp"
+        client, agent = self.make(
+            [self.text_reply("All set.\nDONE"), self.text_reply("progress made")], agentic=True
+        )
+        session = Session(agent, "on")
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", temp):
+            agent.send("do the task")
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        log = (temp / "log.txt").read_text(encoding="utf-8")
+        self.assertIn("progress made", log)
+        self.assertNotIn("All set.", log)
+
+    def test_the_log_file_is_blocked_from_the_model(self) -> None:
+        # The same defense in depth as the paste buffer: a workspace given the
+        # log's path as blocked refuses it — the model can neither read nor
+        # plant entries in the user's record.
+        blocked_ws = make_workspace(self.root, blocked=(self.root / LOG_FILE,))
+        with self.assertRaises(ToolError):
+            blocked_ws.resolve(LOG_FILE)
 
 
 if __name__ == "__main__":

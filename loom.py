@@ -73,7 +73,10 @@ model keeps implementing the plan unattended at the prompt's seat. --hours
 HOURS (it requires --agentic-long) bounds that loop by time: for HOURS hours
 from startup every DONE is answered; once the budget is spent, the run
 continues only until the model's next DONE declaration, after which the
-harness stops telling the model to continue and the prompt returns.
+harness stops telling the model to continue and the prompt returns. Every
+completed turn's summary — its final reply, timestamped — is appended to
+.loom-temp/log.txt, a file the model can neither read nor write, so the
+record of what each turn did outlives the loop's resets.
 
 Auth: the harness reads every secret, and its own configuration, from config/ —
 a directory inside this repo that is in .gitignore and invisible to the model
@@ -352,6 +355,36 @@ def read_saved_plan() -> str | None:
         return (TEMP_DIR / PLAN_FILE).read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
+
+
+# The --agentic-long run's turn log: .loom-temp/log.txt, next to the plan file
+# and outside the workspace, so the record of what each turn ended with outlives
+# the loop's /reset — which clears the conversation, not this. The Workspace's
+# blocked list keeps the model from reading or planting entries.
+LOG_FILE = "log.txt"
+
+
+def log_turn_summary(agent: Agent) -> None:
+    """Append one completed turn's summary to .loom-temp/log.txt, timestamped.
+
+    --agentic-long only: every turn that fully succeeded — the user's and each
+    auto-continue's — has its final reply text (the model's report of what it
+    did) appended under a local-time stamp, so the user can see when the model
+    finished each action. A reply with no text (e.g. a cut-off that left only
+    thinking) logs nothing. The directory is created when missing; a write that
+    fails is reported and never fatal — the log is for the user, the run is the
+    point.
+    """
+    text = agent.last_reply_text().strip()
+    if not text:
+        return
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        with (TEMP_DIR / LOG_FILE).open("a", encoding="utf-8") as log:
+            log.write(f"[{stamp}]\n{text}\n\n")
+    except OSError as e:
+        print(style.warning(f"  [could not log the turn summary to {TEMP_DIR / LOG_FILE}: {e}]"))
 
 
 def build_resume_message(root: Path, commands: bool, user_text: str | None, driven: bool) -> str | None:
@@ -710,6 +743,9 @@ def run_agentic_long(
             print(style.error(f"  [could not reach the API: {e}; the agentic-long loop stops here]"))
             del session.agent.messages[history_len:]
             return
+        # The turn fully succeeded: its summary goes to the log before the next
+        # iteration's /reset clears it out of the conversation.
+        log_turn_summary(session.agent)
 
 
 def main() -> None:
@@ -1000,7 +1036,7 @@ def main() -> None:
         # A --redact-file or --api-config named outside config/ is blocked the
         # same way (its path can be anywhere the user chose); the ones in
         # config/ need no entry, because the whole directory is protected below.
-        blocked=(TEMP_DIR / PASTE_FILE, args.redact_file)
+        blocked=(TEMP_DIR / PASTE_FILE, TEMP_DIR / LOG_FILE, args.redact_file)
         + ((args.api_config,) if args.api_config else ()),
         # config/ holds the API keys and the redaction list, so it is refused
         # outright — not listed, not readable, not writable, not searchable —
@@ -1225,6 +1261,9 @@ def main() -> None:
                 # over while the announcements keep coming) instead of the next
                 # input() — so the prompt only returns when the run stalls, or
                 # once --hours' budget is spent and the next DONE arrives.
+                # The turn's summary is logged first, timestamped, so the
+                # record survives the loop's resets.
+                log_turn_summary(agent)
                 run_agentic_long(session, args, root, commands_enabled, deadline)
         except KeyboardInterrupt:
             print("\n" + style.warning("  [interrupted]"))

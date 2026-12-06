@@ -154,6 +154,12 @@ and its state lives in files, not in the conversation:
   once the budget is spent the run continues only until the model's next `DONE`
   declaration — the check sits between turns, never inside one — after which
   the harness stops telling the model to continue and the prompt returns.
+- In `--agentic-long` mode, every completed turn's summary — the model's final
+  reply, the report of what it did — is appended to the harness's
+  `.loom-temp/log.txt` under a local timestamp, so the record of when each
+  action finished outlives the loop's `/reset`s; the log is blocked from the
+  model (like the paste buffer), and a failed log write is reported but never
+  stops the run.
 
 ## Layout and dependency direction
 

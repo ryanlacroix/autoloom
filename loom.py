@@ -65,7 +65,11 @@ carries — and the planning flow saves the newest plan to .loom-temp/plan.md.
 open one), pointing the model at its durable state; --drive runs unattended,
 resubmitting the resume message turn after turn (it implies --agentic) until
 the model's reply ends with the word DONE, the turn budget is reached, or the
-first API error stops the run.
+first API error stops the run. --agentic-long (it implies --agentic too) keeps
+the prompt loop but answers the model's own done announcements — replies ending
+with that same DONE word — instead of the next prompt: the conversation is
+cleared (a /reset) and the continue-plan message is submitted again, so the
+model keeps implementing the plan unattended at the prompt's seat.
 
 Auth: the harness reads every secret, and its own configuration, from config/ —
 a directory inside this repo that is in .gitignore and invisible to the model
@@ -95,7 +99,14 @@ from pathlib import Path
 from ui import splash, style
 from core.agent import Agent
 from core.commands import MAIN_BRANCHES, CommandRunner
-from core.prompts import CONTINUE_MESSAGE, DRIVE_DONE_WORD, DRIVE_NOTE, continue_plan_note, system_prompt
+from core.prompts import (
+    AGENTIC_LONG_CONTINUE_NOTE,
+    CONTINUE_MESSAGE,
+    DRIVE_DONE_WORD,
+    DRIVE_NOTE,
+    continue_plan_note,
+    system_prompt,
+)
 from core.screen import SHOTS_DIR, ScreenRunner, screen_backend
 from core.session import PASTE_FILE, PLAN_FILE, TEMP_DIR, Session, Submit
 from api.anthropic_client import AnthropicClient, load_endpoint_config
@@ -643,6 +654,43 @@ def run_drive(agent: Agent, base_message: str, turns: int, args) -> None:
     )
 
 
+def run_agentic_long(session: Session, args, root: Path, commands_enabled: bool) -> None:
+    """The --agentic-long loop: answer every announced done with a /reset and a continue.
+
+    Called after a turn succeeds in the prompt loop. While the model's newest
+    reply announces completion — the last non-empty line is the DONE word,
+    exactly the shape reply_is_done already knows from --drive — the
+    conversation is cleared (Session.reset, what /reset does) and a resume
+    message is submitted: the continue-plan frame with the saved plan's text
+    when one exists (build_resume_message), or a bare continue instruction
+    (AGENTIC_LONG_CONTINUE_NOTE) when nothing was saved to quote. Each of these
+    auto-turns is a full agentic turn — auto-continues included — and the same
+    rollback applies: an interrupted or failed auto-turn is reported and drops
+    back to the prompt, leaving the history as the last clean state.
+    """
+    while reply_is_done(session.agent.last_reply_text()):
+        print(style.dim("  [the model reports done: clearing the conversation and asking it to continue]"))
+        session.reset()
+        message = build_resume_message(root, commands_enabled, None, driven=False)
+        if message is None:
+            message = AGENTIC_LONG_CONTINUE_NOTE
+        history_len = len(session.agent.messages)
+        try:
+            session.agent.send(message)
+        except KeyboardInterrupt:
+            print("\n" + style.warning("  [interrupted; the agentic-long loop stops here]"))
+            del session.agent.messages[history_len:]
+            return
+        except APIError as e:
+            report_api_error(e, args)
+            del session.agent.messages[history_len:]
+            return
+        except APIConnectionError as e:
+            print(style.error(f"  [could not reach the API: {e}; the agentic-long loop stops here]"))
+            del session.agent.messages[history_len:]
+            return
+
+
 def main() -> None:
     # Rebinds the module's MODEL_CHOICES when an endpoint config supplies its own list.
     global MODEL_CHOICES
@@ -667,6 +715,16 @@ def main() -> None:
         "trimmed — exactly as /compact does); also implies --allow-commands, "
         "since an unattended run needs to test its own work; the model reports what "
         "it changed and ran",
+    )
+    parser.add_argument(
+        "--agentic-long",
+        action="store_true",
+        help="agentic mode that answers its own completion (implies --agentic): everything "
+        "--agentic does — auto-approved writes, commands and captures, self-resuming replies, "
+        "automatic compaction — plus one loop: when the model's reply ends with the single word "
+        f"{DRIVE_DONE_WORD} (its announced done), the harness clears the conversation (a /reset) "
+        "and submits a fixed message telling the model to continue implementing the plan — the "
+        "saved plan quoted back when one exists — instead of waiting at the prompt",
     )
     parser.add_argument(
         "--allow-commands",
@@ -754,6 +812,17 @@ def main() -> None:
         f"(default: {REDACT_FILE} in config/, next to loom.py)",
     )
     args = parser.parse_args()
+    # --agentic-long is --agentic plus the done-and-reset loop in the prompt
+    # loop (run_agentic_long): it implies --agentic here, like --drive does,
+    # so every downstream switch (approver, prompt, tools, auto-continues,
+    # compaction) is the agentic one. It works by answering the model at the
+    # prompt, so --drive's promptless shape contradicts it, and the implied
+    # --agentic's autonomy meets --talk's read-only stance the same way
+    # --agentic's own does (the check below, once the implication has run).
+    if args.agentic_long and args.drive is not None:
+        parser.error("--agentic-long answers DONE at the prompt; --drive never reaches a prompt; drop one of them")
+    if args.agentic_long:
+        args.agentic = True
     if args.agentic and args.talk:
         # A pair that contradicts itself is refused rather than resolved by
         # precedence: --talk stops every write, so the auto-approval would never
@@ -922,7 +991,10 @@ def main() -> None:
         # the run_command bullet and its rules, agentic swaps the approval
         # rule. A run without either flag sends exactly what loom sent.
         system_prompt=system_prompt(
-            agentic=args.agentic, commands=commands_enabled, screenshot=screenshot_enabled
+            agentic=args.agentic,
+            commands=commands_enabled,
+            screenshot=screenshot_enabled,
+            agentic_long=args.agentic_long,
         ),
         # The tool definitions follow the same switches: run_command and
         # screenshot are offered only when the session can actually use them.
@@ -993,6 +1065,14 @@ def main() -> None:
                 "continue on their own; the context is compacted automatically past 200k input tokens "
                 "(the last two turns stay verbatim, older tool results are trimmed); "
                 "git work goes on the model's own branches — main is protected."
+            )
+        )
+    if args.agentic_long:
+        print(
+            style.warning(
+                "Agentic-long mode: every reply that ends with the single word DONE is answered "
+                "with a /reset and a fixed continue message (the saved plan quoted back when one "
+                "exists), so the model keeps implementing the plan without anyone at the prompt."
             )
         )
     if drive_turns is not None:
@@ -1083,6 +1163,12 @@ def main() -> None:
             # Plan state advances only once the turn fully succeeded, so a failed
             # or interrupted turn leaves the previous state in place.
             session.advance(result.plan)
+            if args.agentic_long:
+                # The done-and-reset loop: a reply that announced completion is
+                # answered here (a /reset plus the continue message, over and
+                # over while the announcements keep coming) instead of the next
+                # input() — so the prompt only returns when the run stalls.
+                run_agentic_long(session, args, root, commands_enabled)
         except KeyboardInterrupt:
             print("\n" + style.warning("  [interrupted]"))
             del agent.messages[history_len:]

@@ -1,5 +1,6 @@
 """Tests for agentic mode (--agentic): the prompt variant, the auto-approval, and
-the auto-continue after a cut-off reply.
+the auto-continue after a cut-off reply — plus --agentic-long's done-announce
+rule, its flag wiring, and the done-and-reset loop (run_agentic_long).
 
 Without --agentic nothing changes: Agent's default system prompt is the shared
 SYSTEM_PROMPT, loom.py wires make_approver's interactive path, and a cut-off
@@ -14,20 +15,24 @@ prints), and that a reply the output limit cut off is resumed with the exact
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 import tests.util  # noqa: F401  turns colors off, so printed text is plain
 
-from loom import make_approver
+from loom import main, make_approver, run_agentic_long
 
+from api.http_client import APIError
 from core.agent import Agent
 from core.prompts import (
     AGENTIC_APPROVAL_RULE,
     AGENTIC_COMMAND_APPROVAL_RULE,
+    AGENTIC_LONG_CONTINUE_NOTE,
     COMMAND_TOOL_BULLET,
     CONTINUE_MESSAGE,
+    DONE_ANNOUNCE_RULE,
+    DRIVE_DONE_WORD,
     SCREENSHOT_TOOL_BULLET,
     SYSTEM_PROMPT,
     USER_APPROVAL_RULE,
@@ -41,6 +46,7 @@ from core.prompts import (
     system_prompt,
 )
 from core.prompts import DRIVE_NOTE
+from core.session import Session
 
 from tests.test_agent import FakeClient
 from tests.util import WorkspaceTest, make_workspace
@@ -352,6 +358,174 @@ class AutoContinueTest(WorkspaceTest):
         self.assertEqual(agent.messages[2]["content"], CONTINUE_MESSAGE)
         self.assertEqual(agent.messages[4]["content"], CONTINUE_MESSAGE)
         self.assertIn("stopped after 2 automatic continues", out.getvalue())
+
+
+class AgenticLongPromptTest(unittest.TestCase):
+    """--agentic-long's prompt is the agentic one plus the DONE announce rule.
+
+    The flag reuses everything --agentic assembles and adds exactly one line —
+    DONE_ANNOUNCE_RULE, spliced into the working-method bullets — so the model
+    learns the announcement convention (reply_is_done's DONE-as-last-line
+    shape) alongside the run it is in.
+    """
+
+    def test_the_done_rule_joins_only_when_agentic_long_is_set(self) -> None:
+        self.assertIn(DONE_ANNOUNCE_RULE, system_prompt(agentic=True, agentic_long=True))
+        self.assertNotIn(DONE_ANNOUNCE_RULE, system_prompt(agentic=True))
+        self.assertNotIn(DONE_ANNOUNCE_RULE, SYSTEM_PROMPT)
+
+    def test_the_agentic_long_variant_differs_by_exactly_the_rule_line(self) -> None:
+        # The same preservation guarantee the agentic pair-pins carry: with the
+        # rule line removed, the --agentic-long prompt is byte-for-byte the
+        # agentic one it runs on top of.
+        agentic = system_prompt(agentic=True, commands=True)
+        long = system_prompt(agentic=True, commands=True, agentic_long=True)
+        stripped = "\n".join(line for line in long.split("\n") if line != DONE_ANNOUNCE_RULE)
+        self.assertEqual(stripped, agentic)
+
+    def test_the_done_rule_is_a_single_bullet_line(self) -> None:
+        # One bullet of the working-method section, like every other spliced
+        # rule: no line break, or the assembly would misalign the section.
+        self.assertTrue(DONE_ANNOUNCE_RULE.startswith("- "))
+        self.assertNotIn("\n", DONE_ANNOUNCE_RULE)
+        # ...and it names the word reply_is_done watches for.
+        self.assertIn(f" {DRIVE_DONE_WORD} ", f" {DONE_ANNOUNCE_RULE} ")
+
+    def test_the_reset_and_continue_note_is_not_in_any_prompt(self) -> None:
+        # The continue message travels in a message after the /reset, never in
+        # the system prompt — the prompt describes the session's capabilities.
+        self.assertNotIn(AGENTIC_LONG_CONTINUE_NOTE, system_prompt(agentic=True, agentic_long=True))
+
+
+class AgenticLongFlagTest(unittest.TestCase):
+    """main()'s argparse: --agentic-long implies --agentic and refuses its pairs.
+
+    Both refusals happen in parser.error before any config file is read, so
+    main() can be driven to them with sys.argv patched and no endpoint present.
+    The --talk refusal doubles as the implication's pin: it only fires because
+    the implication set args.agentic on the way past.
+    """
+
+    def run_main(self, argv: list) -> None:
+        with (
+            mock.patch("sys.argv", ["loom.py", *argv]),
+            mock.patch("loom.style.clear_screen"),
+        ):
+            main()
+
+    def test_drive_contradicts_agentic_long(self) -> None:
+        with (
+            self.assertRaises(SystemExit) as caught,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.run_main([".", "--agentic-long", "--drive", "5"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("drop one of them", err.getvalue())
+
+    def test_talk_contradicts_agentic_long_because_it_implies_agentic(self) -> None:
+        # The --agentic/--talk contradiction check sits after the implication,
+        # so this error only fires if --agentic-long set args.agentic = True.
+        with (
+            self.assertRaises(SystemExit) as caught,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.run_main([".", "--agentic-long", "--talk"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--agentic is autonomous", err.getvalue())
+
+
+class AgenticLongLoopTest(WorkspaceTest):
+    """run_agentic_long: a DONE reply is answered with a /reset and a continue.
+
+    The loop's whole contract: while the newest reply's last non-empty line is
+    the DONE word, the conversation is cleared (Session.reset) and a resume
+    message is submitted — the continue-plan frame with the saved plan when one
+    exists, the bare continue note when nothing was saved — and the next DONE
+    is answered the same way. Anything else leaves the session untouched, and
+    a failed auto-turn rolls its messages back and drops to the prompt.
+    """
+
+    def make(self, responses: list, **kwargs):
+        client = FakeClient(responses)
+        agent = Agent(client, self.ws, model="test-model", **kwargs)
+        return client, agent, Session(agent, "on")
+
+    def done(self, text="All set.") -> dict:
+        return {"content": [{"type": "text", "text": f"{text}\nDONE"}], "stop_reason": "end_turn"}
+
+    def plain(self, text="progress made") -> dict:
+        return {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
+
+    def test_a_done_reply_triggers_reset_and_continue(self) -> None:
+        # With nothing saved to quote (TEMP_DIR patched to an empty directory,
+        # so build_resume_message returns None), the fallback continue note is
+        # the auto-turn's whole first message, on top of a cleared history.
+        client, agent, session = self.make([self.done(), self.plain()], agentic=True)
+        with (
+            redirect_stdout(io.StringIO()) as out,
+            mock.patch("loom.TEMP_DIR", self.root / "no-temp"),
+        ):
+            agent.send("do the task")
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        self.assertEqual(len(client.bodies), 2)
+        # The /reset cleared everything: the auto-turn's history is exactly one
+        # user turn and its reply — the finished task's messages are gone.
+        self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant"])
+        self.assertEqual(agent.messages[0]["content"], AGENTIC_LONG_CONTINUE_NOTE)
+        self.assertEqual(agent.messages[1]["content"][0]["text"], "progress made")
+        self.assertIn("clearing the conversation", out.getvalue())
+
+    def test_a_saved_plan_is_quoted_into_the_continue_message(self) -> None:
+        # With a plan saved in .loom-temp/plan.md, the reset's continue message
+        # is the continue-plan frame plus that text, so the model can rebuild
+        # the task the cleared conversation used to hold.
+        plan_dir = self.root / "temp"
+        plan_dir.mkdir()
+        (plan_dir / "plan.md").write_text("STEP ONE: fix the bug.", encoding="utf-8")
+        client, agent, session = self.make([self.done(), self.plain()], agentic=True)
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", plan_dir):
+            agent.send("do the task")
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        message = agent.messages[0]["content"]
+        self.assertTrue(message.startswith("[Continue plan"))
+        self.assertIn("STEP ONE: fix the bug.", message)
+        self.assertNotIn(AGENTIC_LONG_CONTINUE_NOTE, message)
+
+    def test_every_further_done_is_answered_the_same_way(self) -> None:
+        # Two DONE replies in a row: two resets, two auto-turns; the third
+        # reply (no DONE) ends the loop, and its messages stay in place.
+        client, agent, session = self.make(
+            [self.done("first"), self.done("second"), self.plain()], agentic=True
+        )
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        self.assertEqual(len(client.bodies), 3)
+        self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant"])
+        self.assertEqual(agent.messages[1]["content"][0]["text"], "progress made")
+
+    def test_a_reply_without_done_leaves_the_session_untouched(self) -> None:
+        client, agent, session = self.make([self.plain()], agentic=True)
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            before = list(agent.messages)
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        self.assertEqual(agent.messages, before)
+        self.assertEqual(len(client.bodies), 1)
+
+    def test_a_failed_auto_turn_rolls_back_and_stops(self) -> None:
+        # The auto-turn's API failure rolls its messages back (the reset
+        # already cleared the history, so the rollback empties it) and ends the
+        # loop without consuming further responses.
+        client, agent, session = self.make(
+            [self.done(), APIError(429, "rate limited")], agentic=True
+        )
+        with redirect_stdout(io.StringIO()) as out, mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            run_agentic_long(session, mock.Mock(), self.root, commands_enabled=False)
+        self.assertEqual(agent.messages, [])
+        self.assertEqual(len(client.bodies), 2)
+        self.assertIn("rate limited", out.getvalue())
 
 
 if __name__ == "__main__":

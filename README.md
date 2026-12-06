@@ -53,6 +53,7 @@ resuming a saved plan (`/continue-plan`), and thinking toggles.
     python loom.py <dir> --allow-commands  # the model can run shell commands (each run asks)
     python loom.py <dir> --allow-screenshot  # the model can capture the screen or one window (each capture asks)
     python loom.py <dir> --agentic         # agentic mode: auto-approved writes, commands and captures, unattended; replies self-resume
+    python loom.py <dir> --agentic-long    # agentic mode, kept going: every DONE reply triggers a /reset and a continue (implies --agentic)
     python loom.py <dir> --drive 30        # continue the saved plan turn by turn until DONE (implies --agentic)
     python -m unittest discover -v         # run the test suite
 
@@ -137,6 +138,16 @@ and its state lives in files, not in the conversation:
   context window. A turn whose history was already compacted keeps that
   compacted conversation after a failure; what the rollback guarantees is the
   durable state.
+- `--agentic-long` (implies `--agentic`) keeps the prompt loop but answers its
+  own completion: when a reply ends with the single word `DONE` — the word its
+  prompt teaches the model to end a finished plan with — the harness clears the
+  conversation (a `/reset`) and submits the continue message (the continue-plan
+  frame with the saved plan quoted back when one exists, a bare continue note
+  when nothing was saved), telling the model to keep implementing the plan,
+  and loops for every further `DONE` the same way. Each of those auto-turns
+  rolls back on an interrupt or API error like any other, dropping back to the
+  prompt. It contradicts `--drive` (which never reaches a prompt) and is
+  refused alongside `--talk`.
 
 ## Layout and dependency direction
 

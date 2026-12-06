@@ -14,11 +14,12 @@ else.
 The four mode notes are prepended to a user message to set how it must be
 answered (read-only, plan request, plan update, plan approved); the notes that
 disable tools are built by functions naming exactly the tools the run has.
-The continue nudge is the fixed text the /continue command sends, and the
-compact texts ask for the summary of the conversation (/compact) and frame it
-once it replaces the history. Keeping the wording here, rather than scattered
-through the loop, puts prompt work in one editable place and keeps it out of
-the code.
+The continue nudge is the fixed text the /continue command sends, the
+done-announce rule and the reset-and-continue note are the two fixed texts
+--agentic-long lives on, and the compact texts ask for the summary of the
+conversation (/compact) and frame it once it replaces the history. Keeping the
+wording here, rather than scattered through the loop, puts prompt work in one
+editable place and keeps it out of the code.
 """
 
 from core.commands import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS
@@ -42,6 +43,25 @@ USER_COMMAND_APPROVAL_RULE = (
 AGENTIC_COMMAND_APPROVAL_RULE = (
     "- Writes and commands are approved automatically: never pause to ask permission, carry the "
     "whole task through, and report at the end which files changed and which commands ran."
+)
+
+
+# The stop word --drive ends its driving on and --agentic-long answers with a
+# /reset and a continue instruction; one definition, because loom.py's
+# reply_is_done watches for exactly this word (as the reply's last line) in
+# both flows.
+DRIVE_DONE_WORD = "DONE"
+
+# Spliced only into an --agentic-long prompt (system_prompt's agentic_long
+# flag): how the model announces the whole plan is complete. The harness reads
+# exactly this word off the reply's last line and answers it with a /reset plus
+# the continue message, so the rule says when to spend the word. It joins the
+# working-method bullets, leaving the agentic prompt otherwise unchanged.
+DONE_ANNOUNCE_RULE = (
+    f"- When the whole plan is complete, end your final reply with the single word "
+    f"{DRIVE_DONE_WORD} as its last line: the harness reads that word, clears the "
+    "conversation, and asks you to continue implementing the plan. Use it only when "
+    "every step of the plan is genuinely finished."
 )
 
 
@@ -184,7 +204,12 @@ _REPLY_RULE_COMMANDS = (
 )
 
 
-def system_prompt(agentic: bool = False, commands: bool = False, screenshot: bool = False) -> str:
+def system_prompt(
+    agentic: bool = False,
+    commands: bool = False,
+    screenshot: bool = False,
+    agentic_long: bool = False,
+) -> str:
     """The system prompt one session sends, assembled from the pieces its flags
     select.
 
@@ -196,7 +221,10 @@ def system_prompt(agentic: bool = False, commands: bool = False, screenshot: boo
     for its automatic counterpart, and an agentic commands run additionally
     carries the git rule (own branches, never main), so an agentic prompt
     differs from the interactive prompt of the same shape by those one or two
-    lines. A run with no flag gets exactly loom's prompt (SYSTEM_PROMPT below).
+    lines. agentic_long adds only the DONE announce rule (DONE_ANNOUNCE_RULE)
+    to the working-method bullets, so a --agentic-long prompt differs from its
+    agentic one by that one line. A run with no flag gets exactly loom's prompt
+    (SYSTEM_PROMPT below).
     """
     tool_bullets = list(_TOOL_BULLETS)
     if commands:
@@ -210,7 +238,11 @@ def system_prompt(agentic: bool = False, commands: bool = False, screenshot: boo
         + ((_PROGRESS_MEMORY_RULE,) if commands else ())
         + ((_AGENTIC_GIT_RULE,) if agentic and commands else ())
     )
-    method_part = "\n".join(_METHOD_BULLETS + ((_COMMAND_METHOD_BULLET,) if commands else ()))
+    method_part = "\n".join(
+        _METHOD_BULLETS
+        + ((_COMMAND_METHOD_BULLET,) if commands else ())
+        + ((DONE_ANNOUNCE_RULE,) if agentic_long else ())
+    )
     reply_part = _REPLY_RULE_COMMANDS if commands else _REPLY_RULE_NO_COMMANDS
     return (
         (_OPENER_COMMANDS if commands else _OPENER_NO_COMMANDS)
@@ -321,13 +353,27 @@ def continue_plan_note(commands: bool = False) -> str:
 
 # Appended to the resume message by --drive only: how turn-by-turn driving
 # works, and the one word that ends the run (loom.py's reply_is_done watches
-# for exactly this word as the reply's last line).
-DRIVE_DONE_WORD = "DONE"
+# for DRIVE_DONE_WORD, defined above system_prompt(), as the reply's last
+# line; --agentic-long answers the same word with a reset and a continue).
 DRIVE_NOTE = (
     "\n\n[Drive mode: no one reads these replies between turns — decide and act, and never stop "
     "to ask. Each turn carries the remaining work as far as it fits. When the whole plan is "
     "complete, finish a last PROGRESS.md update plus its commit, then end the reply with the "
     f"single word {DRIVE_DONE_WORD} as its last line.]"
+)
+
+# The fallback continue message --agentic-long submits after its /reset when
+# there is nothing to quote (loom.py's build_resume_message returned None —
+# no saved plan in .loom-temp/plan.md and no PROGRESS.md or ROADMAP.md in the
+# workspace): the conversation — and the plan that lived in it — is gone, so
+# this frames the reply as a continue instruction and points the model at the
+# durable state it can still rebuild from. When a saved plan does exist, the
+# continue-plan frame (continue_plan_note) plus that text is sent instead.
+AGENTIC_LONG_CONTINUE_NOTE = (
+    "[The conversation was just cleared (/reset): your previous run announced "
+    "the plan complete, and the task continues. Rebuild the task's state from "
+    "PROGRESS.md (and ROADMAP.md, when one exists) in the project root and from "
+    "the project files themselves, then continue implementing whatever remains.]"
 )
 
 # The fixed text /continue sends, telling the model to resume a reply cut off

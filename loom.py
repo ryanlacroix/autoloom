@@ -69,7 +69,11 @@ first API error stops the run. --agentic-long (it implies --agentic too) keeps
 the prompt loop but answers the model's own done announcements — replies ending
 with that same DONE word — instead of the next prompt: the conversation is
 cleared (a /reset) and the continue-plan message is submitted again, so the
-model keeps implementing the plan unattended at the prompt's seat.
+model keeps implementing the plan unattended at the prompt's seat. --hours
+HOURS (it requires --agentic-long) bounds that loop by time: for HOURS hours
+from startup every DONE is answered; once the budget is spent, the run
+continues only until the model's next DONE declaration, after which the
+harness stops telling the model to continue and the prompt returns.
 
 Auth: the harness reads every secret, and its own configuration, from config/ —
 a directory inside this repo that is in .gitignore and invisible to the model
@@ -89,9 +93,11 @@ Uses only the Python standard library; the API is called directly over HTTPS.
 import argparse
 import codecs
 import difflib
+import math
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -654,7 +660,9 @@ def run_drive(agent: Agent, base_message: str, turns: int, args) -> None:
     )
 
 
-def run_agentic_long(session: Session, args, root: Path, commands_enabled: bool) -> None:
+def run_agentic_long(
+    session: Session, args, root: Path, commands_enabled: bool, deadline: float | None = None
+) -> None:
     """The --agentic-long loop: answer every announced done with a /reset and a continue.
 
     Called after a turn succeeds in the prompt loop. While the model's newest
@@ -667,8 +675,21 @@ def run_agentic_long(session: Session, args, root: Path, commands_enabled: bool)
     auto-turns is a full agentic turn — auto-continues included — and the same
     rollback applies: an interrupted or failed auto-turn is reported and drops
     back to the prompt, leaving the history as the last clean state.
+
+    deadline (--hours' monotonic deadline, computed at startup) bounds the
+    loop: between turns, a DONE arriving at or past the deadline is left
+    unanswered — no reset, no continue — and the loop returns to the prompt.
+    The check never lands inside a turn, so the run always drains to its next
+    declared DONE before the auto-continuing stops. None means no budget.
     """
     while reply_is_done(session.agent.last_reply_text()):
+        if deadline is not None and time.monotonic() >= deadline:
+            print(
+                style.dim(
+                    "  [--hours budget spent: this DONE ends the auto-continuing; the prompt returns]"
+                )
+            )
+            return
         print(style.dim("  [the model reports done: clearing the conversation and asking it to continue]"))
         session.reset()
         message = build_resume_message(root, commands_enabled, None, driven=False)
@@ -725,6 +746,17 @@ def main() -> None:
         f"{DRIVE_DONE_WORD} (its announced done), the harness clears the conversation (a /reset) "
         "and submits a fixed message telling the model to continue implementing the plan — the "
         "saved plan quoted back when one exists — instead of waiting at the prompt",
+    )
+    parser.add_argument(
+        "--hours",
+        type=float,
+        default=None,
+        metavar="HOURS",
+        help="bound the --agentic-long loop by time (requires --agentic-long): the "
+        "done-and-reset loop answers DONE announcements normally for HOURS hours from "
+        "startup; once the budget is spent the run continues only until the model's "
+        "next DONE declaration, after which the harness stops telling the model to "
+        "continue and the prompt returns",
     )
     parser.add_argument(
         "--allow-commands",
@@ -823,6 +855,22 @@ def main() -> None:
         parser.error("--agentic-long answers DONE at the prompt; --drive never reaches a prompt; drop one of them")
     if args.agentic_long:
         args.agentic = True
+    # --hours bounds only the --agentic-long loop: the budget counts from
+    # startup, and once it is spent the loop answers no further DONE — the
+    # in-flight turn always drains to its next announcement first, because the
+    # check sits between turns, never inside one. Without --agentic-long there
+    # is no loop to bound, so the pair is refused rather than silently ignored.
+    if args.hours is not None:
+        if not args.agentic_long:
+            parser.error("--hours bounds the --agentic-long loop; pass --agentic-long with it")
+        if args.hours <= 0 or not math.isfinite(args.hours):
+            parser.error("--hours needs a positive, finite number of hours")
+    # The budget's deadline on the monotonic clock (immune to system-clock
+    # changes), computed once at startup: run_agentic_long checks it between
+    # turns and answers no DONE after it. None when the run has no budget.
+    deadline: float | None = None
+    if args.agentic_long and args.hours is not None:
+        deadline = time.monotonic() + args.hours * 3600
     if args.agentic and args.talk:
         # A pair that contradicts itself is refused rather than resolved by
         # precedence: --talk stops every write, so the auto-approval would never
@@ -1075,6 +1123,14 @@ def main() -> None:
                 "exists), so the model keeps implementing the plan without anyone at the prompt."
             )
         )
+    if args.agentic_long and args.hours is not None:
+        print(
+            style.warning(
+                f"Hours budget: the done-and-reset loop runs for {args.hours:g} hour(s) from startup; "
+                "afterwards the run continues only until the model's next DONE, and the harness "
+                "stops telling it to continue."
+            )
+        )
     if drive_turns is not None:
         print(
             style.warning(
@@ -1167,8 +1223,9 @@ def main() -> None:
                 # The done-and-reset loop: a reply that announced completion is
                 # answered here (a /reset plus the continue message, over and
                 # over while the announcements keep coming) instead of the next
-                # input() — so the prompt only returns when the run stalls.
-                run_agentic_long(session, args, root, commands_enabled)
+                # input() — so the prompt only returns when the run stalls, or
+                # once --hours' budget is spent and the next DONE arrives.
+                run_agentic_long(session, args, root, commands_enabled, deadline)
         except KeyboardInterrupt:
             print("\n" + style.warning("  [interrupted]"))
             del agent.messages[history_len:]

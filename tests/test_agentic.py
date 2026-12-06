@@ -14,6 +14,7 @@ prints), and that a reply the output limit cut off is resumed with the exact
 
 import io
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -433,6 +434,28 @@ class AgenticLongFlagTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, 2)
         self.assertIn("--agentic is autonomous", err.getvalue())
 
+    def test_hours_without_agentic_long_is_refused(self) -> None:
+        # The budget only bounds the --agentic-long loop, so on its own it is
+        # a contradiction, refused rather than silently ignored.
+        with (
+            self.assertRaises(SystemExit) as caught,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.run_main([".", "--hours", "2"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--agentic-long", err.getvalue())
+
+    def test_hours_must_be_a_positive_finite_number(self) -> None:
+        for value in ("0", "-1", "inf", "nan"):
+            with self.subTest(value=value):
+                with (
+                    self.assertRaises(SystemExit) as caught,
+                    redirect_stderr(io.StringIO()) as err,
+                ):
+                    self.run_main([".", "--agentic-long", "--hours", value])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("positive, finite", err.getvalue())
+
 
 class AgenticLongLoopTest(WorkspaceTest):
     """run_agentic_long: a DONE reply is answered with a /reset and a continue.
@@ -526,6 +549,36 @@ class AgenticLongLoopTest(WorkspaceTest):
         self.assertEqual(agent.messages, [])
         self.assertEqual(len(client.bodies), 2)
         self.assertIn("rate limited", out.getvalue())
+
+    def test_a_spent_hours_budget_ends_at_the_next_done(self) -> None:
+        # The deadline already passed when the loop looks at the DONE: the
+        # announcement is left unanswered — no reset, no continue — the
+        # history the run left is intact, and the canned reply is never sent.
+        client, agent, session = self.make([self.done(), self.plain()], agentic=True)
+        with redirect_stdout(io.StringIO()) as out, mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            before = list(agent.messages)
+            run_agentic_long(
+                session, mock.Mock(), self.root, commands_enabled=False, deadline=time.monotonic() - 1
+            )
+        self.assertEqual(agent.messages, before)
+        self.assertEqual(len(client.bodies), 1)
+        self.assertEqual(agent.messages[-1]["content"][0]["text"], "All set.\nDONE")
+        self.assertIn("budget spent", out.getvalue())
+
+    def test_an_unspent_hours_budget_continues_as_usual(self) -> None:
+        # A deadline still in the future answers the DONE exactly like the
+        # unbudgeted loop: reset, then the continue message on a cleared
+        # history.
+        client, agent, session = self.make([self.done(), self.plain()], agentic=True)
+        with redirect_stdout(io.StringIO()), mock.patch("loom.TEMP_DIR", self.root / "no-temp"):
+            agent.send("do the task")
+            run_agentic_long(
+                session, mock.Mock(), self.root, commands_enabled=False, deadline=time.monotonic() + 3600
+            )
+        self.assertEqual(len(client.bodies), 2)
+        self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant"])
+        self.assertEqual(agent.messages[0]["content"], AGENTIC_LONG_CONTINUE_NOTE)
 
 
 if __name__ == "__main__":

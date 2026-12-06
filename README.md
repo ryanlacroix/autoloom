@@ -54,6 +54,7 @@ resuming a saved plan (`/continue-plan`), and thinking toggles.
     python loom.py <dir> --allow-screenshot  # the model can capture the screen or one window (each capture asks)
     python loom.py <dir> --agentic         # agentic mode: auto-approved writes, commands and captures, unattended; replies self-resume
     python loom.py <dir> --agentic-long    # agentic mode, kept going: every DONE reply triggers a /reset and a continue (implies --agentic)
+    python loom.py <dir> --agentic-long --hours 8  # same, with a time budget: the next DONE after 8h ends the loop
     python loom.py <dir> --drive 30        # continue the saved plan turn by turn until DONE (implies --agentic)
     python -m unittest discover -v         # run the test suite
 
@@ -148,6 +149,11 @@ and its state lives in files, not in the conversation:
   rolls back on an interrupt or API error like any other, dropping back to the
   prompt. It contradicts `--drive` (which never reaches a prompt) and is
   refused alongside `--talk`.
+- `--hours HOURS` (a positive, finite number; requires `--agentic-long`) bounds
+  that loop by time: for `HOURS` hours from startup every `DONE` is answered;
+  once the budget is spent the run continues only until the model's next `DONE`
+  declaration — the check sits between turns, never inside one — after which
+  the harness stops telling the model to continue and the prompt returns.
 
 ## Layout and dependency direction
 

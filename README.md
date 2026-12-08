@@ -314,9 +314,15 @@ loom.py is the only module that ties them together.
   offered deliberately: window-scoped capture on Windows, the approval prompt
   names its scope, and the target deployment's display is the VM's. On
   Windows the capture is ctypes + GDI alone (no subprocess); on macOS and
-  Linux it is a fixed-argv system tool (`screencapture`; `grim`,
-  ImageMagick's `import`, `gnome-screenshot`), and window scoping is refused
-  on those platforms for now rather than half-implemented.
+  Linux it is a fixed-argv system tool, and window scoping is refused
+  on those platforms for now rather than half-implemented. The tool is picked
+  once at startup and named there (`Screen capture backend: …`) and in every
+  failure it produces: macOS uses `screencapture`; Linux looks for `grim`
+  (wlroots-based Wayland compositors only — on GNOME and KDE it exists but
+  cannot capture), `spectacle` (KDE Plasma, Wayland and X11 alike, and what
+  Fedora KDE ships by default — on a Fedora box with no capture at all,
+  `sudo dnf install spectacle` is usually the whole fix), ImageMagick's
+  `import` (X11) and `gnome-screenshot` (GNOME).
 - Console output is sanitized (`style.sanitize`): control characters a
   terminal would act on are stripped from every model- or file-controlled
   string, and escape sequences are shown as their visible symbol (␛). Text

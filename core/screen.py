@@ -21,7 +21,9 @@ command text replaced by the capture's scope), a bounded wait before the shot, b
 (the grid is capped in cells, the frame in pixels), and a capture that names its platform
 limits rather than guessing — window scoping is Windows-only in this version, the macOS
 backend needs the user to have granted Screen Recording permission, and the Linux backends
-depend on one of a few capture tools being installed. On a headless machine (the deployment
+depend on one of a few capture tools being installed (grim for wlroots Wayland, spectacle for
+KDE Plasma, import for X11, gnome-screenshot for GNOME — the one screen_backend() finds is
+named at startup and in every failure it produces). On a headless machine (the deployment
 target's VM), there is nothing to capture until a display server runs — Xvfb provides one.
 
 Nothing here starts a subprocess on Windows (the GDI capture is ctypes alone); the macOS and
@@ -133,7 +135,7 @@ def decode_png(data: bytes) -> Frame:
     gray / gray+alpha / RGB / RGBA) into a frame.
 
     A small decoder by design: these files come from fixed system tools (screencapture,
-    grim, import, gnome-screenshot) — the PNG the harness itself writes is decoded here too,
+    grim, spectacle, import, gnome-screenshot) — the PNG the harness itself writes is decoded here too,
     which is how the codec tests round-trip — so unknown color types, other bit depths and
     interlacing are refused with a note rather than half-implemented. The size cap fires
     before decompression, so nothing is inflated to whatever its header claims.
@@ -308,27 +310,28 @@ def _no_window_scoping(window: str | None, platform: str) -> None:
     )
 
 
-def _run_writes_png(argv: list, png_path: str) -> bytes:
-    """A fixed-argv capture tool writing a PNG file; the bytes, or a reason."""
+def _run_writes_png(argv: list, png_path: str, tool: str) -> bytes:
+    """A fixed-argv capture tool writing a PNG file; the bytes, or a reason.
+    `tool` is the tool's name for the failure messages, as in _pipe_tool."""
     try:
         completed = subprocess.run(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=CAPTURE_TIMEOUT_SECONDS, check=False,
         )
     except subprocess.TimeoutExpired:
-        raise ToolError(f"the capture tool did not finish within {CAPTURE_TIMEOUT_SECONDS}s") from None
+        raise ToolError(f"{tool} did not finish within {CAPTURE_TIMEOUT_SECONDS}s") from None
     except OSError as e:
-        raise ToolError(f"the capture tool could not run: {e}") from None
+        raise ToolError(f"{tool} could not run: {e}") from None
     if completed.returncode != 0:
         detail = (completed.stderr or b"").decode("utf-8", errors="replace").strip() or "no stderr"
-        raise ToolError(f"the capture tool failed (exit status {completed.returncode}): {detail}"[:500])
+        raise ToolError(f"{tool} failed (exit status {completed.returncode}): {detail}"[:500])
     from_file = Path(png_path)
     try:
         data = from_file.read_bytes()
     finally:
         from_file.unlink(missing_ok=True)
     if not data.startswith(_PNG_MAGIC):
-        raise ToolError("the capture tool did not write a PNG")
+        raise ToolError(f"{tool} did not write a PNG")
     return data
 
 
@@ -456,7 +459,7 @@ def _macos_capture(window: str | None) -> Frame:
     """
     _no_window_scoping(window, "macOS")
     png_path = _png_tmp()
-    data = _run_writes_png(["screencapture", "-x", png_path], png_path)
+    data = _run_writes_png(["screencapture", "-x", png_path], png_path, "screencapture")
     return _decode_png_bytes(data)
 
 
@@ -467,8 +470,15 @@ def _png_tmp() -> str:
     return path
 
 
-def _pipe_tool(argv: list, platform: str) -> Capture:
-    """A fixed-argv capture tool that writes its PNG to stdout, as a Capture."""
+def _pipe_tool(argv: list, tool: str, platform: str) -> Capture:
+    """A fixed-argv capture tool that writes its PNG to stdout, as a Capture.
+
+    `tool` is the tool's own name, carried into every failure message: a capture
+    that fails names the tool that failed ("grim failed (exit status 1): …"),
+    so the model and the user can see which backend ran and why it balked —
+    grim on a non-wlroots compositor and a portal-blocked tool are otherwise
+    indistinguishable from a broken session.
+    """
 
     def capture(window: str | None) -> Frame:
         _no_window_scoping(window, platform)
@@ -478,62 +488,83 @@ def _pipe_tool(argv: list, platform: str) -> Capture:
                 timeout=CAPTURE_TIMEOUT_SECONDS, check=False,
             )
         except subprocess.TimeoutExpired:
-            raise ToolError(f"the capture tool did not finish within {CAPTURE_TIMEOUT_SECONDS}s") from None
+            raise ToolError(f"{tool} did not finish within {CAPTURE_TIMEOUT_SECONDS}s") from None
         except OSError as e:
-            raise ToolError(f"the capture tool could not run: {e}") from None
+            raise ToolError(f"{tool} could not run: {e}") from None
         if completed.returncode != 0:
             detail = (completed.stderr or b"").decode("utf-8", errors="replace").strip() or "no stderr"
-            raise ToolError(f"the capture tool failed (exit status {completed.returncode}): {detail}"[:500])
+            raise ToolError(f"{tool} failed (exit status {completed.returncode}): {detail}"[:500])
         return _decode_png_bytes(completed.stdout)
 
     return capture
 
 
-def _file_tool(argv_prefix: list, platform: str) -> Capture:
-    """A fixed-argv capture tool that writes its PNG to a path appended last."""
+def _file_tool(argv_prefix: list, tool: str, platform: str) -> Capture:
+    """A fixed-argv capture tool that writes its PNG to a path appended last;
+    `tool` is its name for the failure messages, as in _pipe_tool."""
 
     def capture(window: str | None) -> Frame:
         _no_window_scoping(window, platform)
         png_path = _png_tmp()
-        data = _run_writes_png([*argv_prefix, png_path], png_path)
+        data = _run_writes_png([*argv_prefix, png_path], png_path, tool)
         return _decode_png_bytes(data)
 
     return capture
 
 
-def _unix_backend() -> Capture | None:
-    """The first capture tool this system offers, or None with none installed.
+# Spectacle's silent whole-screen capture: -b keeps the GUI closed, -n the
+# notification, and -o names the file. The default capture mode with -b is the
+# whole screen, which is all this harness offers (window scoping is Windows-only
+# in this version). The flags are stable across the Plasma releases the CLI is
+# documented on; a session whose portal blocks even the background capture
+# fails loudly — the error names the tool and carries spectacle's own stderr.
+SPECTACLE_ARGV = ["spectacle", "-b", "-n", "-o"]
 
-    Discovery is one shutil.which check per candidate, in this fixed order: grim
-    (wlroots and other Wlroots-based Wayland compositors), import (ImageMagick on
-    X11), gnome-screenshot (GNOME). There is no fallback chain at capture time —
-    the tool picked at startup is the one that runs, and a failure of its own
-    comes back as the tool result, which the model can read and act on.
+
+def _unix_backend() -> tuple[str, Capture] | None:
+    """The first capture tool this system offers — its name and its Capture —
+    or None with none installed.
+
+    Discovery is one shutil.which check per candidate, in this fixed order.
+    Wayland: grim (wlroots and other wlroots-based compositors — on GNOME and
+    KDE it exists but cannot capture, so it stays first only for the compositors
+    it actually serves), then spectacle (KDE Plasma, Wayland and X11 alike, and
+    what Fedora KDE ships by default), then gnome-screenshot (GNOME). X11:
+    spectacle first for the same reason, then import (ImageMagick), then
+    gnome-screenshot. There is no fallback chain at capture time — the tool
+    picked at startup is the one that runs, and a failure of its own comes back
+    as the tool result, which names it and carries its stderr.
     """
     if os.environ.get("WAYLAND_DISPLAY"):
         if shutil.which("grim"):
-            return _pipe_tool(["grim", "-t", "png", "-"], "Linux (Wayland)")
+            return "grim", _pipe_tool(["grim", "-t", "png", "-"], "grim", "Linux (Wayland)")
+        if shutil.which("spectacle"):
+            return "spectacle", _file_tool(SPECTACLE_ARGV, "spectacle", "Linux (Wayland)")
         if shutil.which("gnome-screenshot"):
-            return _file_tool(["gnome-screenshot", "-f"], "Linux (GNOME)")
+            return "gnome-screenshot", _file_tool(["gnome-screenshot", "-f"], "gnome-screenshot", "Linux (GNOME)")
         return None
+    if shutil.which("spectacle"):
+        return "spectacle", _file_tool(SPECTACLE_ARGV, "spectacle", "Linux (X11)")
     if shutil.which("import"):
-        return _pipe_tool(["import", "-window", "root", "png:-"], "Linux (X11)")
+        return "import", _pipe_tool(["import", "-window", "root", "png:-"], "import", "Linux (X11)")
     if shutil.which("gnome-screenshot"):
-        return _file_tool(["gnome-screenshot", "-f"], "Linux (GNOME)")
+        return "gnome-screenshot", _file_tool(["gnome-screenshot", "-f"], "gnome-screenshot", "Linux (GNOME)")
     return None
 
 
-def screen_backend() -> Capture | None:
-    """The platform's capture backend, or None when this system has none.
+def screen_backend() -> tuple[str, Capture] | None:
+    """The platform's capture backend — the tool's name and its Capture — or
+    None when this system has none.
 
     loom.py calls this once at startup: a None result means the screenshot tool
     is not offered at all (the model is never offered a capture that cannot run),
-    and the flag that enabled it is reported as a no-op instead.
+    and the flag that enabled it is reported as a no-op instead. The name is
+    what the startup line and every failure message call the backend by.
     """
     if sys.platform == "win32":
-        return _windows_capture
+        return "GDI", _windows_capture
     if sys.platform == "darwin":
-        return _macos_capture if shutil.which("screencapture") else None
+        return ("screencapture", _macos_capture) if shutil.which("screencapture") else None
     return _unix_backend()
 
 

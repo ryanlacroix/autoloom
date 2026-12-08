@@ -1058,7 +1058,11 @@ def main() -> None:
     # screenshot tool is not offered at all and the flag is a no-op, reported
     # at startup — the same gate shape as the commands switch above.
     screenshot_requested = args.agentic or args.allow_screenshot
+    # The backend is the tool's name and its capture callable (screen.py picks
+    # one at startup); the name is what the startup line and every capture
+    # failure call it by, so a broken backend is diagnosable at a glance.
     capture_backend = screen_backend()
+    capture_tool = capture_backend[0] if capture_backend else None
     screenshot_enabled = screenshot_requested and capture_backend is not None
     # The branches the git guard protects: default main and master, or the
     # names the user gave (--main-branch), so a repo whose integration branch
@@ -1117,7 +1121,7 @@ def main() -> None:
         # only when capture is enabled and a backend exists. The runner holds
         # the shots directory and the numbering; the capture lives in it, the
         # approval still lives here.
-        screen=ScreenRunner(TEMP_DIR / SHOTS_DIR, capture_backend) if screenshot_enabled else None,
+        screen=ScreenRunner(TEMP_DIR / SHOTS_DIR, capture_backend[1]) if screenshot_enabled else None,
     )
     # The client talks to whichever API was chosen: Ollama Cloud by default, or
     # the --api-config endpoint. Each provider's config file holds its key, and
@@ -1216,12 +1220,15 @@ def main() -> None:
     if screenshot_requested and not screenshot_enabled:
         print(
             style.warning(
-                "Screen capture was requested, but this platform offers no capture backend "
-                "(screencapture on macOS; grim, ImageMagick's import or gnome-screenshot on Linux); "
-                "the screenshot tool was not offered."
+                "Screen capture was requested, but no capture tool was found on this system; the "
+                "screenshot tool was not offered. Looked for: screencapture (macOS); on Linux, grim "
+                "(wlroots Wayland only), spectacle (KDE Plasma — on Fedora it ships with Plasma, so "
+                "sudo dnf install spectacle if it is missing), ImageMagick's import (X11) or "
+                "gnome-screenshot (GNOME)."
             )
         )
     elif screenshot_enabled:
+        print(style.dim(f"Screen capture backend: {capture_tool}"))
         if args.yes or args.agentic:
             print(
                 style.warning(

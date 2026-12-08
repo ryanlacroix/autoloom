@@ -9,11 +9,14 @@ numbering and its absence-of-backend gate.
 """
 
 import io
+import os
 import struct
+import sys
 import unittest
 import zlib
 from contextlib import redirect_stdout
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import tests.util  # noqa: F401  turns colors off, so printed text is plain
 
@@ -24,9 +27,13 @@ from core.screen import (
     MAX_WAIT_SECONDS,
     MAX_WINDOW_CHARS,
     LUMA_RAMP,
+    SPECTACLE_ARGV,
+    _file_tool,
+    _pipe_tool,
     decode_png,
     encode_png,
     render_grid,
+    screen_backend,
 )
 from core.workspace import ToolError
 
@@ -276,6 +283,86 @@ class ScreenRunnerTest(unittest.TestCase):
         _, out, _ = self.run_shot()
         self.assertIn("shot-0001.png", out)
         self.assertIn(".shots", out)  # the injected directory, the real one
+
+
+class BackendDetectionTest(unittest.TestCase):
+    """screen_backend()'s discovery: the candidate order per branch and the
+    name it reports. shutil.which and the environment are patched, so no test
+    looks at the machine it runs on — and the order is the contract: grim only
+    serves wlroots, spectacle is what Fedora KDE ships, and the session's own
+    tool outranks the ones the user has to install."""
+
+    def backend(self, platform: str, tools: set, wayland: bool = False):
+        env = {"WAYLAND_DISPLAY": "wayland-0"} if wayland else {}
+        with (
+            mock.patch.object(sys, "platform", platform),
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("core.screen.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in tools else None),
+        ):
+            return screen_backend()
+
+    def test_wayland_order_grim_then_spectacle_then_gnome(self) -> None:
+        self.assertEqual(self.backend("linux", {"grim", "spectacle", "gnome-screenshot"}, wayland=True)[0], "grim")
+        # spectacle (KDE) before gnome-screenshot: the session's own tool wins.
+        self.assertEqual(self.backend("linux", {"spectacle", "gnome-screenshot"}, wayland=True)[0], "spectacle")
+        self.assertEqual(self.backend("linux", {"gnome-screenshot"}, wayland=True)[0], "gnome-screenshot")
+        # grim alone on a non-wlroots compositor is still picked — its failure
+        # comes back naming it, which is the diagnosable shape by design.
+        self.assertEqual(self.backend("linux", {"grim"}, wayland=True)[0], "grim")
+
+    def test_x11_order_spectacle_then_import_then_gnome(self) -> None:
+        self.assertEqual(self.backend("linux", {"spectacle", "import", "gnome-screenshot"})[0], "spectacle")
+        self.assertEqual(self.backend("linux", {"import", "gnome-screenshot"})[0], "import")
+        self.assertEqual(self.backend("linux", {"gnome-screenshot"})[0], "gnome-screenshot")
+
+    def test_nothing_installed_is_none(self) -> None:
+        self.assertIsNone(self.backend("linux", set(), wayland=True))
+        self.assertIsNone(self.backend("linux", set()))
+
+    def test_windows_and_macos_report_their_tool(self) -> None:
+        self.assertEqual(self.backend("win32", set())[0], "GDI")
+        self.assertEqual(self.backend("darwin", {"screencapture"})[0], "screencapture")
+        self.assertIsNone(self.backend("darwin", set()))
+
+    def test_the_unix_backends_carry_a_callable(self) -> None:
+        # The pair loom.py unpacks: the name for the messages, the callable for
+        # the runner. (Only the name is asserted elsewhere; calling one here
+        # would touch a real display, which no test does.)
+        name, capture = self.backend("linux", {"spectacle"})
+        self.assertEqual(name, "spectacle")
+        self.assertTrue(callable(capture))
+
+
+class ToolErrorNamesTest(unittest.TestCase):
+    """A capture failure names the tool that failed: the anonymous "the capture
+    tool failed …" left grim-on-GNOME, a portal-blocked tool and a broken
+    session indistinguishable. subprocess.run is patched — no process starts."""
+
+    def failing_run(self, returncode: int = 1, stderr: bytes = b"boom"):
+        return mock.Mock(returncode=returncode, stdout=b"", stderr=stderr)
+
+    def test_a_failing_pipe_tool_names_itself(self) -> None:
+        capture = _pipe_tool(["grim", "-t", "png", "-"], "grim", "Linux (Wayland)")
+        with mock.patch("core.screen.subprocess.run", return_value=self.failing_run(stderr=b"unable to capture output")):
+            with self.assertRaises(ToolError) as cm:
+                capture(None)
+        self.assertIn("grim failed (exit status 1): unable to capture output", str(cm.exception))
+
+    def test_a_failing_file_tool_names_itself(self) -> None:
+        capture = _file_tool(SPECTACLE_ARGV, "spectacle", "Linux (Wayland)")
+        with mock.patch("core.screen.subprocess.run", return_value=self.failing_run(stderr=b"portal refused")):
+            with self.assertRaises(ToolError) as cm:
+                capture(None)
+        self.assertIn("spectacle failed (exit status 1): portal refused", str(cm.exception))
+
+    def test_a_timeout_names_itself(self) -> None:
+        import subprocess
+
+        capture = _pipe_tool(["import", "-window", "root", "png:-"], "import", "Linux (X11)")
+        with mock.patch("core.screen.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="import", timeout=10)):
+            with self.assertRaises(ToolError) as cm:
+                capture(None)
+        self.assertIn("import did not finish within", str(cm.exception))
 
 
 if __name__ == "__main__":

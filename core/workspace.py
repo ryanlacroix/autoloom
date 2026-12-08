@@ -1,5 +1,10 @@
 """Sandboxed file access: every path is confined to one project directory.
 
+The one deliberate widening is allowed_dirs: directories the harness lists
+there (loom.py passes /tmp on Linux) may be read and written like any other
+path in the sandbox — subject to the same approver, and still refused if they
+are blocked files or protected directories, or a symlink pointing out of them.
+
 The file tools are the base capability; shell commands are the one deliberate
 extension, and only when the harness passes a runner: run_command delegates to
 an injected CommandRunner (core/commands.py) — the model's test-and-iterate
@@ -161,7 +166,7 @@ class ToolError(Exception):
 
 
 class Workspace:
-    """Confines all file access to one root directory."""
+    """Confines all file access to one root directory (plus allowed_dirs)."""
 
     def __init__(
         self,
@@ -171,6 +176,7 @@ class Workspace:
         blocked: tuple[Path, ...] = (),
         protected_parts: tuple[str, ...] = (".git",),
         protected_dirs: tuple[Path, ...] = (),
+        allowed_dirs: tuple[Path, ...] = (),
         exec_risk_names: tuple[str, ...] = EXEC_RISK_NAMES,
         exec_risk_parts: tuple[str, ...] = EXEC_RISK_PARTS,
         redactor: Redactor | None = None,
@@ -203,6 +209,15 @@ class Workspace:
         # resolve() keeps this working even when the directory does not exist.
         # Kept as case-insensitive keys, like blocked above.
         self.protected_dirs = frozenset(norm_key(p.resolve()) for p in protected_dirs)
+        # Whole directories, by resolved path, the model MAY reach even though
+        # they sit outside the workspace: the harness passes /tmp on Linux, the
+        # one scratch directory a model legitimately needs for shell-adjacent
+        # work. The set widens containment only — blocked files and protected
+        # directories are still refused inside it, and resolve() still follows
+        # symlinks first, so a link inside an allowed directory that points
+        # outside it is refused like any other escape. Kept as case-insensitive
+        # keys, like the two sets above.
+        self.allowed_dirs = frozenset(norm_key(p.resolve()) for p in allowed_dirs)
         # Filenames, and parent directory components, whose writes carry the extra
         # confirmation warning (see EXEC_RISK_NAMES / EXEC_RISK_PARTS above).
         self.exec_risk_names = frozenset(name.lower() for name in exec_risk_names)
@@ -227,16 +242,24 @@ class Workspace:
         ToolError naming the path the model asked for), search's directory
         walk (which silently skips what it refuses), and list_directory (which
         hides what it refuses), so the three can never drift apart: the path
-        must be the workspace root or under it, not one of the blocked files,
-        and not inside a protected directory such as .git or the harness's
-        configuration.
+        must be the workspace root or under it — or, for the directories the
+        harness lists in allowed_dirs (such as /tmp on Linux), at or under one
+        of those — not one of the blocked files, and not inside a protected
+        directory such as .git or the harness's configuration.
         """
-        if resolved != self.root and self.root not in resolved.parents:
-            return "outside the project directory"
         key = norm_key(resolved)
+        inside_root = resolved == self.root or self.root in resolved.parents
+        if not inside_root and not any(at_or_under(key, directory) for directory in self.allowed_dirs):
+            return "outside the project directory"
         if key in self.blocked:
             return "a protected file"
-        if any(part.lower() in self.protected_parts for part in resolved.relative_to(self.root).parts):
+        # The .git rule reads the path's components relative to the root, so it
+        # only applies to paths under it; a path under an allowed directory has
+        # no such spelling, and its own components go unchecked by design —
+        # the root-relative reading is the rule, not an absolute component scan.
+        if inside_root and any(
+            part.lower() in self.protected_parts for part in resolved.relative_to(self.root).parts
+        ):
             return "inside a protected directory (git config and hooks are a command-execution vector)"
         if any(at_or_under(key, directory) for directory in self.protected_dirs):
             return "inside a protected directory (the harness's configuration or scratch state)"
@@ -253,17 +276,28 @@ class Workspace:
         reason = self._denial(target)
         if reason:
             raise ToolError(f"access denied: '{rel_path}' is {reason}")
-        # Containment has settled, so the parts below are all inside the root.
-        # On Windows a reserved device name or an alternate-data-stream colon
-        # would make an approved write go somewhere the diff did not show.
+        # Containment (or an allowed directory) has settled, so the path is
+        # somewhere this Workspace may touch. On Windows a reserved device name
+        # or an alternate-data-stream colon would make an approved write go
+        # somewhere the diff did not show; the check reads the path relative to
+        # the root when it is under one, and by its full components otherwise
+        # (an allowed directory outside the root has no root-relative spelling).
         if os.name == "nt":
-            problem = windows_name_error(target.relative_to(self.root).parts)
+            inside_root = target == self.root or self.root in target.parents
+            parts = target.relative_to(self.root).parts if inside_root else target.parts
+            problem = windows_name_error(parts)
             if problem:
                 raise ToolError(f"access denied: {problem}")
         return target
 
     def display(self, path: Path) -> str:
-        return str(path.relative_to(self.root)) or "."
+        # Paths under an allowed directory outside the root have no relative
+        # spelling under the root, so they fall back to os.path.relpath, which
+        # crosses drives' worth of distance as '../..' chains (e.g. ../tmp/x).
+        try:
+            return str(path.relative_to(self.root)) or "."
+        except ValueError:
+            return os.path.relpath(path, self.root)
 
     def scrub_paths(self, text: str) -> str:
         """Rewrite every absolute path in error text relative to the workspace.
@@ -477,17 +511,21 @@ class Workspace:
         Symlinks are never followed, so a link pointing outside the workspace
         cannot be read through the walk (resolve() already refuses the same
         link when it is named directly), and every entry is re-checked with the
-        same rule as resolve() — containment, blocked files, protected
-        directories — since the walk finds paths itself rather than being
-        handed them. The protected-parts filter repeats _denial's check on
-        purpose: belt and braces for the one directory whose contents must
-        never be searched. Refused entries are skipped silently; binary,
-        unreadable and oversized files are the only ones a note mentions, below.
+        same rule as resolve() — containment or an allowed directory, blocked
+        files, protected directories — since the walk finds paths itself rather
+        than being handed them. The protected-parts filter repeats _denial's
+        check on purpose: belt and braces for the one directory whose contents
+        must never be searched. It reads the entry's components relative to the
+        root where one exists, so a walk rooted in an allowed directory outside
+        the root keeps the rule without an absolute component scan. Refused
+        entries are skipped silently; binary, unreadable and oversized files are
+        the only ones a note mentions, below.
         """
         if entry.is_symlink() or not entry.is_file():
             return False
-        if any(part.lower() in self.protected_parts for part in entry.relative_to(self.root).parts):
-            return False
+        if entry == self.root or self.root in entry.parents:
+            if any(part.lower() in self.protected_parts for part in entry.relative_to(self.root).parts):
+                return False
         return self._denial(entry.resolve()) is None
 
     def search(self, pattern: str, path: str = ".", ignore_case: bool = False, max_results: int = 50) -> str:
@@ -576,7 +614,9 @@ class Workspace:
             scanned_files += 1
             scanned_bytes += len(data)
             text, _encoding = self.decode(data)
-            relative = file.relative_to(self.root).as_posix()
+            # display() falls back to a relpath spelling for allowed directories
+            # outside the root, so the walk can report hits under e.g. /tmp too.
+            relative = self.display(file).replace(os.sep, "/")
             for line_no, line in enumerate(split_file_lines(text), 1):
                 if self.redactor:
                     # Redact BEFORE the match, not only before the cap cut
@@ -781,9 +821,13 @@ class Workspace:
         any parent directory component (__pycache__, venv, .venv, node_modules),
         case-insensitively. The list is deliberately tiny: a tripwire to make
         the one human control — reading the diff — harder to sleep through, not
-        an inventory of every file a build could run.
+        an inventory of every file a build could run. The components are read
+        relative to the root where one exists; an allowed directory outside the
+        root has no such spelling, so its full components are used instead.
         """
-        parts = [part.lower() for part in target.relative_to(self.root).parts]
+        inside_root = target == self.root or self.root in target.parents
+        source = target.relative_to(self.root) if inside_root else target
+        parts = [part.lower() for part in source.parts]
         if (parts and parts[-1] in self.exec_risk_names) or any(
             part in self.exec_risk_parts for part in parts[:-1]
         ):

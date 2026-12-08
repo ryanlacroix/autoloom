@@ -9,7 +9,10 @@ as a fragment.
 """
 
 import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from core.redact import Redactor
@@ -616,6 +619,97 @@ class WindowsNameTest(unittest.TestCase):
     def test_ordinary_names_pass(self) -> None:
         self.assertIsNone(windows_name_error(("readme.md", "sub", "setup.py")))
         self.assertIsNone(windows_name_error(()))
+
+
+class AllowedDirsTest(WorkspaceTest):
+    """allowed_dirs: the directories the harness (loom.py) opens outside the
+    project directory — /tmp on Linux — so the file tools can read and write
+    the model's scratch space. The widening is containment only: blocked
+    files, protected directories and symlinks escaping the allowed directory
+    are still refused, and a Workspace built without allowed_dirs keeps
+    refusing every outside path.
+
+    The tests use a scratch directory created beside the workspace root as a
+    stand-in for /tmp: on Linux a real /tmp often contains the temporary root
+    itself (tempfile.TemporaryDirectory honours TMPDIR), which would make the
+    containment checks vacuous; one real-/tmp check at the end covers the
+    wiring the harness actually uses.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._scratch = tempfile.TemporaryDirectory(prefix="loom-allowed-")
+        self.addCleanup(self._scratch.cleanup)
+        self.scratch = Path(self._scratch.name)
+        self.ws = make_workspace(self.root, allowed_dirs=(self.scratch,))
+
+    def test_without_allowed_dirs_the_directory_is_refused(self) -> None:
+        plain = make_workspace(self.root)
+        with self.assertRaises(ToolError) as cm:
+            plain.resolve(str(self.scratch))
+        self.assertIn("outside the project directory", str(cm.exception))
+
+    def test_paths_under_the_directory_resolve(self) -> None:
+        target = self.scratch / "note.txt"
+        target.write_text("hi\n")
+        self.assertEqual(self.ws.resolve(str(target)), target.resolve())
+
+    def test_read_write_roundtrip_under_the_directory(self) -> None:
+        path = str(self.scratch / "f.txt")
+        self.ws.write_file(path, "hello\n")
+        self.assertEqual(self.ws.read_file(path), "hello\n")
+        self.ws.edit_file(path, "hello", "hallo")
+        self.assertEqual(self.ws.read_file(path), "hallo\n")
+        self.ws.append_file(path, "done\n")
+        self.assertEqual(self.ws.read_file(path), "hallo\ndone\n")
+
+    def test_listing_and_search_reach_the_directory(self) -> None:
+        (self.scratch / "needle.txt").write_text("find me\n")
+        self.assertIn("needle.txt", self.ws.list_directory(str(self.scratch)))
+        result = self.ws.search("find me", path=str(self.scratch))
+        self.assertIn("needle.txt:1: find me", result)
+
+    def test_paths_elsewhere_are_still_refused(self) -> None:
+        for path in ("/etc/passwd", str(self.scratch.parent), "/tmp/../etc/passwd"):
+            with self.assertRaises(ToolError) as cm:
+                self.ws.resolve(path)
+            self.assertIn("outside the project directory", str(cm.exception))
+
+    def test_blocked_file_inside_is_still_refused(self) -> None:
+        secret = self.scratch / "secret.txt"
+        secret.write_text("hush")
+        blocked_ws = make_workspace(self.root, allowed_dirs=(self.scratch,), blocked=(secret,))
+        with self.assertRaises(ToolError) as cm:
+            blocked_ws.resolve(str(secret))
+        self.assertIn("a protected file", str(cm.exception))
+
+    def test_protected_dir_inside_is_still_refused(self) -> None:
+        locked = self.scratch / "locked"
+        locked.mkdir()
+        prot_ws = make_workspace(self.root, allowed_dirs=(self.scratch,), protected_dirs=(locked,))
+        with self.assertRaises(ToolError) as cm:
+            prot_ws.resolve(str(locked / "x.txt"))
+        self.assertIn("protected directory", str(cm.exception))
+
+    def test_symlink_escaping_the_directory_is_refused(self) -> None:
+        outside = self.root / "outside.txt"
+        outside.write_text("data")
+        link = self.scratch / "escape.txt"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available on this platform")
+        with self.assertRaises(ToolError) as cm:
+            self.ws.resolve(str(link))
+        self.assertIn("outside the project directory", str(cm.exception))
+
+    @unittest.skipUnless(sys.platform == "linux", "the real /tmp check is Linux-only")
+    def test_real_tmp_is_open_when_the_harness_passes_it(self) -> None:
+        # loom.py's exact wiring: the workspace root usually sits under /tmp
+        # (tempfile honours TMPDIR), so this also pins that a path at the
+        # allowed directory itself — never under the root — resolves.
+        ws = make_workspace(self.root, allowed_dirs=(Path("/tmp"),))
+        self.assertEqual(ws.resolve("/tmp"), Path("/tmp"))
 
 
 if __name__ == "__main__":

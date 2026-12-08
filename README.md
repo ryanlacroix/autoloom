@@ -29,7 +29,9 @@ enforces, that git work happens on its own branches and never on main: commits
 made on main and pushes to main are refused.
 
 The model gets six file tools (list_directory, read_file, search, write_file,
-edit_file, append_file), all confined to one workspace directory, and — only
+edit_file, append_file), all confined to one workspace directory — plus `/tmp`
+on Linux, the model's scratch space, which the tools open automatically for
+reading and writing — and — only
 when `--allow-commands` or `--agentic` is passed — one execution tool
 (`run_command`), which runs shell commands inside that same directory so the
 model can run the project's own tests or build and iterate on what fails.
@@ -40,7 +42,8 @@ Windows) and shows the model a downsampled character map of it, so the model
 can watch the visual output of a program that has a window; the
 full-resolution PNG is saved to the harness's own `.loom-temp/shots/`, outside
 the workspace, for the user, since the model cannot read binary files.
-Everything else stays shut: no tool reaches outside the workspace, and no other
+Everything else stays shut: no tool reaches outside the workspace (or outside
+`/tmp` on Linux, which is the one named exception), and no other
 execution channel exists (subprocesses start only in `core/commands.py`, the
 non-Windows capture backends of `core/screen.py`, and the /paste editor
 launcher). Every write shows the user a diff first, and every command run and
@@ -341,6 +344,7 @@ loom.py is the only module that ties them together.
 ## Tests
 
 `python -m unittest discover -v` pins the sandbox invariants (containment,
+allowed directories outside the root,
 blocked and protected paths, case-insensitive refusal, redaction-before-
 truncation-and-match, line-number agreement, the read caps, encoding
 round-trips), the tool dispatch allowlist (including the commands and

@@ -1072,6 +1072,14 @@ def main() -> None:
     if args.main_branch:
         main_branches = tuple(dict.fromkeys(n.strip() for n in args.main_branch.split(",") if n.strip()))
 
+    # /tmp is the one directory outside the workspace the file tools may reach:
+    # on Linux it is the model's scratch space (shell commands run under
+    # --allow-commands already land there), so read_file/write_file and friends
+    # open it too — still through the same approver, and still refused for a
+    # symlink pointing out of it. Auto-enabled on Linux only; every other
+    # platform keeps the workspace as the only reachable directory.
+    allowed_dirs = (Path("/tmp"),) if sys.platform == "linux" else ()
+
     workspace = Workspace(
         root,
         # --yes or --agentic: every write approved without asking (--agentic is
@@ -1122,6 +1130,9 @@ def main() -> None:
         # the shots directory and the numbering; the capture lives in it, the
         # approval still lives here.
         screen=ScreenRunner(TEMP_DIR / SHOTS_DIR, capture_backend[1]) if screenshot_enabled else None,
+        # /tmp on Linux: the one outside-root directory the file tools reach,
+        # decided just above so the splash below reports the same boundary.
+        allowed_dirs=allowed_dirs,
     )
     # The client talks to whichever API was chosen: Ollama Cloud by default, or
     # the --api-config endpoint. Each provider's config file holds its key, and
@@ -1190,6 +1201,9 @@ def main() -> None:
 
     splash.print_splash()
     print(f"{style.bold('Workspace:')} {workspace.root}")
+    if allowed_dirs:
+        joined = ", ".join(str(d) for d in allowed_dirs)
+        print(f"{style.bold('Also open:')}  {joined} {style.dim('(readable and writable)')}")
     print(f"{style.bold('Model:')}     {style.model_label(args.model)}")
     if args.think:
         print(f"{style.bold('Thinking:')}  {args.think} {style.dim('(toggle with /thinking-on, /thinking-off)')}")

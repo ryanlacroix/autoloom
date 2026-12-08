@@ -48,13 +48,16 @@ from core.prompts import (
     SYSTEM_PROMPT,
     USER_APPROVAL_RULE,
     USER_COMMAND_APPROVAL_RULE,
+    WORKER_SYSTEM_NOTE,
     _AGENTIC_GIT_RULE,
+    _DELEGATE_METHOD_BULLET,
     _PROGRESS_MEMORY_RULE,
     continue_plan_note,
     plan_feedback_note,
     plan_note,
     read_only_note,
     system_prompt,
+    worker_system_prompt,
 )
 from core.prompts import DRIVE_NOTE
 from core.session import Session
@@ -408,6 +411,44 @@ class AgenticLongPromptTest(unittest.TestCase):
         # The continue message travels in a message after the /reset, never in
         # the system prompt — the prompt describes the session's capabilities.
         self.assertNotIn(AGENTIC_LONG_CONTINUE_NOTE, system_prompt(agentic=True, agentic_long=True))
+
+
+class DelegatePromptTest(unittest.TestCase):
+    """--delegate's prompt is its counterpart plus the one delegation bullet,
+    and the worker's prompt is the run's assembled (agentic) prompt with the
+    worker-role note in front — the same preservation guarantee the other flag
+    pairs carry."""
+
+    def test_the_delegation_bullet_joins_only_when_delegate_is_set(self) -> None:
+        self.assertIn(_DELEGATE_METHOD_BULLET, system_prompt(delegate=True))
+        self.assertNotIn(_DELEGATE_METHOD_BULLET, system_prompt())
+        self.assertNotIn(_DELEGATE_METHOD_BULLET, SYSTEM_PROMPT)
+
+    def test_the_delegate_variant_differs_by_exactly_the_bullet_line(self) -> None:
+        base = system_prompt(agentic=True, commands=True)
+        delegated = system_prompt(agentic=True, commands=True, delegate=True)
+        stripped = "\n".join(line for line in delegated.split("\n") if line != _DELEGATE_METHOD_BULLET)
+        self.assertEqual(stripped, base)
+
+    def test_the_delegation_bullet_is_a_single_line_naming_the_tool(self) -> None:
+        # One bullet of the working-method section, like every other spliced
+        # rule: no line break, and it opens on the tool it describes.
+        self.assertTrue(_DELEGATE_METHOD_BULLET.startswith("- delegate_worker("))
+        self.assertNotIn("\n", _DELEGATE_METHOD_BULLET)
+
+    def test_the_worker_prompt_is_the_run_prompt_with_the_role_note(self) -> None:
+        prompt = worker_system_prompt(commands=True)
+        self.assertTrue(prompt.startswith(WORKER_SYSTEM_NOTE))
+        # The rest is exactly the assembled run prompt — agentic, because a
+        # delegated worker runs unattended under its supervisor's --delegate.
+        self.assertEqual(prompt[len(WORKER_SYSTEM_NOTE) :], "\n\n" + system_prompt(agentic=True, commands=True))
+        self.assertIn(AGENTIC_COMMAND_APPROVAL_RULE, prompt)
+
+    def test_the_worker_note_carries_the_report_contract(self) -> None:
+        # The role note tells the worker what its supervisor expects back: the
+        # milestone in PROGRESS.md, and the DONE word as the reply's last line.
+        self.assertIn("PROGRESS.md", WORKER_SYSTEM_NOTE)
+        self.assertIn(f" {DRIVE_DONE_WORD} ", f" {WORKER_SYSTEM_NOTE} ")
 
 
 class PlanCompleteWordTest(unittest.TestCase):

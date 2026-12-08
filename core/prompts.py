@@ -199,6 +199,19 @@ _COMMAND_METHOD_BULLET = (
     "failing test as the user's next step."
 )
 
+# Spliced only into a --delegate prompt (system_prompt's delegate flag): the
+# supervisor's half of the handoff — one assignment per delegation, and the
+# report is a claim the project must corroborate. It joins the working-method
+# bullets, so a --delegate prompt differs from its non-delegate counterpart of
+# the same shape by that one bullet.
+_DELEGATE_METHOD_BULLET = (
+    "- delegate_worker(instructions) hands ONE assignment to a worker — a fresh agent in a "
+    "completely new context, with the same tools but no view of this conversation. Delegate one "
+    "item at a time: the worker's final report comes back as the tool result, and you verify it "
+    "against the project — read what it changed, run the tests — before assigning the next item. "
+    "The report is a claim; the project is the evidence."
+)
+
 # The Replies section's one rule, per capability shape.
 _REPLY_RULE_NO_COMMANDS = (
     "Replies are rendered as Markdown. Keep them concise: what you did, which files changed, and "
@@ -215,6 +228,7 @@ def system_prompt(
     commands: bool = False,
     screenshot: bool = False,
     agentic_long: bool = False,
+    delegate: bool = False,
 ) -> str:
     """The system prompt one session sends, assembled from the pieces its flags
     select.
@@ -229,8 +243,10 @@ def system_prompt(
     differs from the interactive prompt of the same shape by those one or two
     lines. agentic_long adds only the DONE announce rule (DONE_ANNOUNCE_RULE)
     to the working-method bullets, so a --agentic-long prompt differs from its
-    agentic one by that one line. A run with no flag gets exactly loom's prompt
-    (SYSTEM_PROMPT below).
+    agentic one by that one line. delegate adds only the delegation bullet
+    (_DELEGATE_METHOD_BULLET) to the working-method bullets, so a --delegate
+    prompt differs from its non-delegate counterpart of the same shape by that
+    one line. A run with no flag gets exactly loom's prompt (SYSTEM_PROMPT below).
     """
     tool_bullets = list(_TOOL_BULLETS)
     if commands:
@@ -247,6 +263,7 @@ def system_prompt(
     method_part = "\n".join(
         _METHOD_BULLETS
         + ((_COMMAND_METHOD_BULLET,) if commands else ())
+        + ((_DELEGATE_METHOD_BULLET,) if delegate else ())
         + ((DONE_ANNOUNCE_RULE,) if agentic_long else ())
     )
     reply_part = _REPLY_RULE_COMMANDS if commands else _REPLY_RULE_NO_COMMANDS
@@ -266,6 +283,33 @@ def system_prompt(
 
 
 SYSTEM_PROMPT = system_prompt()
+
+
+# Spliced in front of the assembled prompt a worker runs with
+# (worker_system_prompt below): the worker's role and its report contract. The
+# assignment itself arrives as the worker's first user message (the supervisor's
+# delegate_worker input, redacted by the runner before the turn starts), so the
+# note frames the handoff without quoting anything.
+WORKER_SYSTEM_NOTE = (
+    "You are a worker: a fresh agent handed one assignment by the supervisor that is waiting on "
+    "your report, which arrives as the first user message. Implement exactly that assignment and "
+    "nothing more — no extra features, no refactors beyond it. Verify with the project's own "
+    "tests, commit verified work on your own branch (never main), record the milestone and its "
+    "commit reference in PROGRESS.md, and end your reply with the commit hash and then the single "
+    f"word {DRIVE_DONE_WORD} as its last line: the supervisor verifies your work against the "
+    "project, and your report is all it ever sees of your work."
+)
+
+
+def worker_system_prompt(commands: bool = False, screenshot: bool = False) -> str:
+    """The system prompt the worker agent runs with: the worker's role note in
+    front of the assembled run prompt. The worker runs agentic — delegation
+    exists for unattended runs, so its writes, commands and cut-off resumes are
+    automatic, exactly like the supervisor's — while commands and screenshot
+    follow the run's own capabilities, so the worker's prompt describes the
+    tools it was actually given (never delegate_worker: core/delegate.py drops
+    it from the worker's list)."""
+    return WORKER_SYSTEM_NOTE + "\n\n" + system_prompt(agentic=True, commands=commands, screenshot=screenshot)
 
 
 def _extra_disabled_note(screenshot: bool) -> str:

@@ -2,7 +2,7 @@
 
 A minimal coding harness for Ollama Cloud models — or any Anthropic-compatible
 `/v1/messages` endpoint via `--api-config` — written with only the Python
-standard library. It is loom's locked-down harness by default, plus three
+standard library. It is loom's locked-down harness by default, plus four
 autoloom deviations: `--agentic`, which turns the approval flow over to the
 harness, resumes cut-off replies automatically, prints interim token counts
 with every call that continues a turn, and compacts the conversation itself
@@ -17,7 +17,14 @@ its workspace — implied by `--agentic`, since an unattended run needs to test
 its own work and iterate — and `--allow-screenshot`, which lets the model
 capture the screen (or one window) and see it, implied by `--agentic` too,
 since an unattended run may need to watch the visual output of what it
-launched. In agentic mode the model is told, and the runner
+launched, and `--delegate`, the supervisor/worker handoff (implied by
+`--agentic` too, since a supervising run is unattended as well): a
+`delegate_worker` tool that runs one assignment in a fresh worker agent — a
+completely new context, the same workspace and tools, none of the supervisor's
+conversation — and returns its final report as the tool result, so the
+supervisor's context stays the size of the reports rather than of the work;
+each worker's full transcript is saved to `.loom-temp/workers/`, hidden from
+the model like the screenshots. In agentic mode the model is told, and the runner
 enforces, that git work happens on its own branches and never on main: commits
 made on main and pushes to main are refused.
 
@@ -53,6 +60,7 @@ resuming a saved plan (`/continue-plan`), and thinking toggles.
     python loom.py <dir> --allow-commands  # the model can run shell commands (each run asks)
     python loom.py <dir> --allow-screenshot  # the model can capture the screen or one window (each capture asks)
     python loom.py <dir> --agentic         # agentic mode: auto-approved writes, commands and captures, unattended; replies self-resume
+    python loom.py <dir> --delegate        # supervisor mode: delegate_worker hands assignments to fresh-context workers (implies --agentic)
     python loom.py <dir> --agentic-long    # agentic mode, kept going: every DONE reply triggers a /reset and a continue (implies --agentic)
     python loom.py <dir> --agentic-long --hours 8  # same, with a time budget: the next DONE after 8h ends the loop
     python loom.py <dir> --drive 30        # continue the saved plan turn by turn until DONE (implies --agentic)
@@ -163,6 +171,35 @@ and its state lives in files, not in the conversation:
   model (like the paste buffer), and a failed log write is reported but never
   stops the run.
 
+## Supervisor and worker
+
+`--delegate` (implies `--agentic`) turns the session into a supervisor: it
+gets a `delegate_worker(instructions)` tool that hands ONE assignment to a
+worker — a fresh `Agent` in a completely new context, built by
+`core/delegate.py`'s `WorkerRunner` over the same `Workspace` (the same
+sandbox, approver and redaction) and the run's tool list minus the delegation
+tool, so a worker can never delegate further and the handoff stays one level
+deep. The worker runs one full agentic turn — auto-continues, trims and
+auto-compaction included — under a worker system prompt (its role, the
+verify-with-tests rule, the commit-on-your-branch rule, and a report contract:
+end with the commit hash and the `DONE` word), and its final report comes back
+to the supervisor as the tool result: the supervisor's context accumulates
+reports, not the work. The streamed labels say which voice is talking — the
+supervisor's replies (and its compaction) stream under `model [supervisor]>`,
+a worker's under `model [worker]>` — while every run without `--delegate`
+keeps the bare model name. Its system prompt carries one added bullet — the
+supervisor verifies each report against the project (reads, tests) before
+assigning the next item. Everything else is the harness's usual shape: the
+worker's instructions and its report pass the redaction filter, an API failure
+becomes a failed tool result like any other, read-only messages (`/talk`,
+`/plan`) refuse the delegation at dispatch, and an agent wired without a
+runner refuses it too (absence is the gate, like the command and screen
+runners). Each worker's full transcript — assignment, report, and every tool
+call and result — is saved to `.loom-temp/workers/worker-N.md`, numbered per
+run and protected by path like `shots/`, so the model can neither read a
+transcript nor plant one; a failed transcript write is reported but never
+stops the handoff.
+
 ## Layout and dependency direction
 
     loom.py            the entry point and composition root: argparse, key and
@@ -170,8 +207,12 @@ and its state lives in files, not in the conversation:
     core/
       agent.py         the conversation loop: request body, tool dispatch, usage,
                        and compaction
+      delegate.py      the supervisor/worker handoff: the WorkerRunner that runs
+                       each delegate_worker call in a fresh worker Agent, and the
+                       numbered transcripts in .loom-temp/workers/
       prompts.py       every fixed text sent to the model (built by system_prompt()
-                       from the run's flags; system prompt, mode notes)
+                       from the run's flags; system prompt, mode notes, and the
+                       worker's role prompt)
       session.py       the loop's state: plan mode, pending paste, plan saving
       tools.py         the tool schemas (all_tools(commands, screenshot)), the dispatch allowlist
       commands.py      the shell-command runner: the one subprocess-using module
@@ -316,8 +357,12 @@ the live turn's round trips cutting as units — the mid-task resume note, a
 silent no-cut crossing that keeps the check armed, a failed attempt leaving
 the history unchanged), the between-turns trim (the kept window, payload and
 error-flag preservation, idempotence, the per-request live-turn trim), the
-session state machine, and agentic mode's prompt variants
+session state machine, agentic mode's prompt variants
 (each differing from its interactive counterpart in exactly the approval
-rule). Run them
+rule), and the delegation (`--delegate`: the tool's enabled/disabled gate,
+the runner's fresh-worker handoff and numbered transcripts, the worker's tool
+list without the delegation tool, redaction of instructions and report, the
+no-runner and read-only refusals at dispatch, and the transcripts
+directory's protection). Run them
 before and after any
 change under `core/` — they are the acceptance criteria for refactors.

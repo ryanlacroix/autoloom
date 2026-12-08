@@ -97,6 +97,17 @@ class ToolListTest(unittest.TestCase):
         self.assertEqual(names(all_tools(True, screenshot=True))[-2:], ["run_command", "screenshot"])
         self.assertEqual(TOOLS, all_tools(False))  # the base list is still never mutated
 
+    def test_delegate_worker_appends_only_when_enabled(self) -> None:
+        names = lambda tools: [tool["name"] for tool in tools]
+        self.assertNotIn("delegate_worker", names(all_tools(False)))
+        self.assertNotIn("delegate_worker", names(all_tools(True)))  # agentic-on does not imply delegation
+        self.assertEqual(names(all_tools(False, delegate=True))[-1], "delegate_worker")
+        self.assertEqual(
+            names(all_tools(True, screenshot=True, delegate=True))[-3:],
+            ["run_command", "screenshot", "delegate_worker"],
+        )
+        self.assertEqual(TOOLS, all_tools(False))  # the base list is still never mutated
+
 
 if __name__ == "__main__":
     unittest.main()

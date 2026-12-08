@@ -182,10 +182,17 @@ class Agent:
         tools: list | None = None,
         commands_enabled: bool = False,
         screenshot_enabled: bool = False,
+        delegate=None,
+        role: str | None = None,
     ):
         self.client = client
         self.workspace = workspace
         self.model = model
+        # The role the streamed labels show: None keeps the bare model name
+        # (every run but --delegate's), while a delegated run's supervisor
+        # passes "supervisor" and each worker "worker" (core/delegate.py), so
+        # the two voices are tellable apart at a glance in one terminal.
+        self.role = role
         # The system prompt request_body() and compact_body() send: the shared
         # SYSTEM_PROMPT by default (a run without --agentic is unchanged), or the
         # agentic variant when --agentic is set, whose only difference is the
@@ -238,6 +245,20 @@ class Agent:
         # Same for screenshot: whether the session offers it (loom.py's flag
         # AND a platform backend), so the notes name it only when it exists.
         self.screenshot_enabled = screenshot_enabled
+        # The worker runner (core/delegate.py's WorkerRunner), injected by
+        # loom.py only under --delegate: delegate_worker's dispatch needs it,
+        # and its absence is the gate the dispatch refuses on — the same
+        # pattern as the Workspace's command and screen runners. This Agent
+        # does not import core.delegate (the dependency runs the other way:
+        # delegate.py imports Agent to build each worker).
+        self.delegate = delegate
+
+    @property
+    def stream_label(self) -> str:
+        """The label StreamPrinter paints this agent's streams under: the model
+        name, with the role in brackets when one is set ("model [worker]"), so
+        a delegated run's two voices are tellable apart."""
+        return f"{self.model} [{self.role}]" if self.role else self.model
 
     def set_model(self, model: str) -> None:
         """Switch the model used for later messages (/model, like --model at startup).
@@ -361,7 +382,7 @@ class Agent:
         note = COMPACT_NOTE + (COMPACT_TAIL_NOTE if tail else "")
         if focus:
             note += COMPACT_FOCUS.format(focus=focus) + "\n"
-        printer = StreamPrinter(self.model, self.show_thinking)
+        printer = StreamPrinter(self.stream_label, self.show_thinking)
         response = self.client.create_message(self.compact_body(note, prefix, tail), printer)
         call_usage = response.get("usage") or Usage()
         # The call completed, so it counts even when its summary is unusable: in
@@ -516,7 +537,7 @@ class Agent:
                     self.messages.append({"role": "user", "content": AUTO_COMPACT_RESUME_MESSAGE})
             # A fresh printer per API call: the rule only divides a tool-free
             # thinking block from the reply streamed in the same response.
-            printer = StreamPrinter(self.model, self.show_thinking)
+            printer = StreamPrinter(self.stream_label, self.show_thinking)
             response = self.client.create_message(self.request_body(), printer)
             call_usage = response.get("usage") or Usage()
             turn_usage.add(call_usage)
@@ -624,6 +645,13 @@ class Agent:
             elif name == "screenshot":
                 # The capture scope is the interesting part; the wait is noise.
                 shown = tool_input.get("window") or "(whole screen)"
+            elif name == "delegate_worker":
+                # The assignment is the interesting part of the echo; a long
+                # one is cut here, like the command's — the runner is fed the
+                # input uncut.
+                shown = tool_input.get("instructions", "")
+                if isinstance(shown, str) and len(shown) > 200:
+                    shown = shown[:200] + "..."
             else:
                 shown = tool_input.get("path", "")
             # The echo line is printed before the tools validate anything, and
@@ -639,7 +667,19 @@ class Agent:
                     raise ToolError("commands are disabled: this message is read-only (sent with /talk or /plan)")
                 if self.read_only and name == "screenshot":
                     raise ToolError("screen capture is disabled: this message is read-only (sent with /talk or /plan)")
-                result = run_tool(self.workspace, name, tool_input)
+                if name == "delegate_worker":
+                    # The one tool whose dispatch does not go through run_tool:
+                    # it needs the injected WorkerRunner, not the Workspace.
+                    # A read-only message (/talk, /plan) refuses it like the
+                    # write tools — a delegated worker writes — and so does an
+                    # agent wired without a runner (absence is the gate).
+                    if self.read_only:
+                        raise ToolError("delegation is disabled: this message is read-only (sent with /talk or /plan)")
+                    if self.delegate is None:
+                        raise ToolError("delegation is not enabled in this session")
+                    result = self.delegate.run(tool_input.get("instructions"))
+                else:
+                    result = run_tool(self.workspace, name, tool_input)
                 if self.redactor:
                     result = self.redactor.redact_content(result)
                 tool_results.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": result})

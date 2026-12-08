@@ -43,6 +43,16 @@ workspace — for the user; the map the model gets is text, so it flows through
 redaction and caps like every other tool result, but the pixels themselves
 bypass text redaction.
 
+The third, supervisor/worker: --delegate (which implies --agentic) gives the
+model a delegate_worker tool that hands one assignment at a time to a worker —
+a fresh agent in a completely new context, same workspace and tools, no view of
+the supervisor's conversation — and returns its final report as the tool
+result, so the supervisor's context stays the size of the reports rather than
+of the work. Each worker's full transcript is saved to .loom-temp/workers/
+(next to the screenshots: protected by path, for the user's audit); the
+delegation code lives in core/delegate.py, and the worker cannot delegate
+further — the runner drops the tool from its list.
+
 The model can still only list, read and write files inside the workspace; any
 path that resolves outside it (via "..", absolute paths, or symlinks) is
 rejected. The .git directory is off limits too — its config and hooks are a
@@ -111,6 +121,7 @@ from pathlib import Path
 from ui import splash, style
 from core.agent import Agent
 from core.commands import MAIN_BRANCHES, CommandRunner
+from core.delegate import WORKERS_DIR, WorkerRunner
 from core.prompts import (
     AGENTIC_LONG_CONTINUE_NOTE,
     CONTINUE_MESSAGE,
@@ -843,6 +854,16 @@ def main() -> None:
         "with no capture backend on this platform the tool is not offered)",
     )
     parser.add_argument(
+        "--delegate",
+        action="store_true",
+        help="delegate mode (implies --agentic): the model gets a delegate_worker tool that hands "
+        "one assignment at a time to a worker — a fresh agent in a completely new context, with "
+        "the same tools but none of this conversation — and receives its final report as the tool "
+        "result, so the supervisor's context stays the size of the reports rather than of the "
+        "work; the supervisor verifies each report against the project before assigning the next "
+        "item, and each worker's full transcript is saved to .loom-temp/workers/ for the user",
+    )
+    parser.add_argument(
         "--main-branch",
         default=None,
         help="the branch name(s) the git guard keeps from moving — the model may work on "
@@ -922,6 +943,12 @@ def main() -> None:
     if args.agentic_long and args.drive is not None:
         parser.error("--agentic-long answers DONE at the prompt; --drive never reaches a prompt; drop one of them")
     if args.agentic_long:
+        args.agentic = True
+    # --delegate is agentic too: a supervisor that waits on a worker's report
+    # is a run meant to go unattended, so the workers it spawns run with the
+    # auto-approvals and self-resuming turns like their own. The --talk refusal
+    # below covers it through the implied --agentic.
+    if args.delegate:
         args.agentic = True
     # --hours bounds only the --agentic-long loop: the budget counts from
     # startup, and once it is spent the loop answers no further DONE — the
@@ -1074,10 +1101,11 @@ def main() -> None:
         # outright — not listed, not readable, not writable, not searchable —
         # wherever it sits relative to the workspace: by path, not by name, so
         # a project's own "config" directory stays reachable. The screenshots
-        # directory is protected the same way (by path, so the model can never
-        # read or plant a PNG even when this repo is the workspace): its files
-        # are the capture pipeline's own state, not project material.
-        protected_dirs=(CONFIG_DIR, TEMP_DIR / SHOTS_DIR),
+        # and worker-transcripts directories are protected the same way (by
+        # path, so the model can never read or plant a PNG or a transcript even
+        # when this repo is the workspace): their files are the capture and
+        # delegation pipelines' own state, not project material.
+        protected_dirs=(CONFIG_DIR, TEMP_DIR / SHOTS_DIR, TEMP_DIR / WORKERS_DIR),
         exec_risk_names=exec_risk_names,
         # The shell-command runner (core/commands.py): present only when
         # command execution is enabled, so absence is the gate run_command
@@ -1094,32 +1122,66 @@ def main() -> None:
     # The client talks to whichever API was chosen: Ollama Cloud by default, or
     # the --api-config endpoint. Each provider's config file holds its key, and
     # endpoint_config is that file's contents. Both take the same think setting
-    # and expose the same interface to the Agent.
+    # and expose the same interface to the Agent. A factory rather than one
+    # instance: --delegate's workers each get a fresh client of their own.
+    def make_client():
+        return (
+            AnthropicClient(endpoint_config, think=args.think)
+            if args.api_config
+            else OllamaClient(endpoint_config, think=args.think)
+        )
+
+    # --delegate: the worker runner the supervisor's delegate_worker dispatch
+    # needs, built only under the flag (absence is the gate, like the command
+    # and screen runners above). The worker is given the run's full tool list;
+    # the runner itself drops delegate_worker from it, so the one-level limit
+    # holds no matter who wires it.
+    delegate_runner = (
+        WorkerRunner(
+            client_factory=make_client,
+            workspace=workspace,
+            tools=all_tools(commands_enabled, screenshot=screenshot_enabled, delegate=True),
+            model=args.model,
+            redactor=redactor,
+            show_thinking=not args.hide_thinking,
+            transcript_dir=TEMP_DIR / WORKERS_DIR,
+            commands_enabled=commands_enabled,
+            screenshot_enabled=screenshot_enabled,
+        )
+        if args.delegate
+        else None
+    )
     agent = Agent(
-        AnthropicClient(endpoint_config, think=args.think)
-        if args.api_config
-        else OllamaClient(endpoint_config, think=args.think),
+        make_client(),
         workspace,
         model=args.model,
         show_thinking=not args.hide_thinking,
         redactor=redactor,
         # The system prompt is assembled for the run's shape: commands on adds
         # the run_command bullet and its rules, agentic swaps the approval
-        # rule. A run without either flag sends exactly what loom sent.
+        # rule, delegate adds the delegation bullet. A run without any of them
+        # sends exactly what loom sent.
         system_prompt=system_prompt(
             agentic=args.agentic,
             commands=commands_enabled,
             screenshot=screenshot_enabled,
             agentic_long=args.agentic_long,
+            delegate=args.delegate,
         ),
-        # The tool definitions follow the same switches: run_command and
-        # screenshot are offered only when the session can actually use them.
-        tools=all_tools(commands_enabled, screenshot=screenshot_enabled),
+        # The tool definitions follow the same switches: run_command, screenshot
+        # and delegate_worker are offered only when the session can use them.
+        tools=all_tools(commands_enabled, screenshot=screenshot_enabled, delegate=args.delegate),
         # ...and --agentic turns on run_turn's automatic /continue for
         # cut-off replies.
         agentic=args.agentic,
         commands_enabled=commands_enabled,
         screenshot_enabled=screenshot_enabled,
+        # ...and --delegate turns on the delegate_worker dispatch.
+        delegate=delegate_runner,
+        # The streamed labels carry the role under --delegate, so the
+        # supervisor's and the workers' voices are tellable apart in one
+        # terminal; every other run keeps the bare model name.
+        role="supervisor" if args.delegate else None,
     )
 
     splash.print_splash()
@@ -1181,6 +1243,16 @@ def main() -> None:
                 "continue on their own; the context is compacted automatically past 200k input tokens "
                 "(the last two turns stay verbatim, older tool results are trimmed); "
                 "git work goes on the model's own branches — main is protected."
+            )
+        )
+    if args.delegate:
+        print(
+            style.warning(
+                "Delegate mode: the model can hand one assignment at a time to a worker — a fresh "
+                "agent in a completely new context — and gets its report back; the supervisor "
+                "verifies each report against the project before the next assignment, and each "
+                "worker's full transcript is saved to .loom-temp/workers/ (outside the workspace, "
+                "hidden from the model)."
             )
         )
     if args.agentic_long:

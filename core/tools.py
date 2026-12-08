@@ -223,19 +223,53 @@ SCREENSHOT_TOOL = {
 }
 
 
-def all_tools(commands: bool, screenshot: bool = False) -> list:
+WORKER_TOOL = {
+    "name": "delegate_worker",
+    "description": (
+        "Hand ONE assignment to a worker: a fresh agent, in a completely new context with none of "
+        "this conversation, implementing exactly the instructions given — the same project and the "
+        "same tools, but it cannot delegate further. The result is the worker's final report; its "
+        "full transcript is saved outside the workspace for the user. One assignment per call: "
+        "verify the report against the project (read what it changed, run the tests) before "
+        "handing over the next item. The worker's file changes persist even if its run fails."
+    ),
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "instructions": {
+                "type": "string",
+                "description": "The one assignment: what to implement, which files or area it "
+                "concerns, and how the result should be reported (which tests to run, which "
+                "commit to make).",
+            },
+        },
+        "required": ["instructions"],
+        "additionalProperties": False,
+    },
+}
+
+
+def all_tools(commands: bool, screenshot: bool = False, delegate: bool = False) -> list:
     """The tool definitions for one session: the six base tools, plus run_command
     only when command execution is enabled (loom.py: --allow-commands, or --agentic,
     which implies it), plus screenshot only when screen capture is enabled
     (--allow-screenshot, or --agentic, which implies it) AND the platform has a
-    capture backend. A disabled tool is left out of the request entirely, so the
-    model is never offered an execution or observation channel it cannot use; the
-    dispatch allowlist below still refuses any call whose name it does not know."""
+    capture backend, plus delegate_worker only when delegation is enabled
+    (--delegate, which implies --agentic). A disabled tool is left out of the
+    request entirely, so the model is never offered a channel it cannot use; the
+    dispatch allowlist below still refuses any call whose name it does not know.
+    delegate_worker is the one tool whose dispatch is not here: it needs the
+    WorkerRunner agent.py holds, not the Workspace, so it is routed in
+    execute_tools — and an Agent wired without a runner refuses it, absence
+    being the gate exactly as for the runners below."""
     base = list(TOOLS)
     if commands:
         base.append(COMMAND_TOOL)
     if screenshot:
         base.append(SCREENSHOT_TOOL)
+    if delegate:
+        base.append(WORKER_TOOL)
     return base
 
 

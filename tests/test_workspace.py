@@ -8,6 +8,7 @@ and redaction runs before any truncation so a configured string is never shown
 as a fragment.
 """
 
+import base64
 import os
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from core.redact import Redactor
+from core.screen import encode_png
 from core.workspace import (
     MAX_WRITE_BYTES,
     ToolError,
@@ -619,6 +621,68 @@ class WindowsNameTest(unittest.TestCase):
     def test_ordinary_names_pass(self) -> None:
         self.assertIsNone(windows_name_error(("readme.md", "sub", "setup.py")))
         self.assertIsNone(windows_name_error(()))
+
+
+class ReadImageTest(WorkspaceTest):
+    """read_image: the image counterpart of read_file. The result is a text
+    note plus one image block carrying the file's bytes; the sandbox rules are
+    read_file's own (containment, symlinks resolved first), and the two
+    refusals unique to images — a non-image file and one over the byte cap —
+    are pinned here."""
+
+    def write_png(self, name: str = "pic.png") -> bytes:
+        data = encode_png(2, 2, bytes(12))  # a real, tiny 2x2 RGB PNG
+        (self.root / name).write_bytes(data)
+        return data
+
+    def test_a_png_reads_as_a_text_note_plus_an_image_block(self) -> None:
+        data = self.write_png()
+        result = self.ws.read_image("pic.png")
+        self.assertEqual([block["type"] for block in result], ["text", "image"])
+        self.assertIn("pic.png", result[0]["text"])
+        self.assertIn("image/png", result[0]["text"])
+        source = result[1]["source"]
+        self.assertEqual(source["type"], "base64")
+        self.assertEqual(source["media_type"], "image/png")
+        self.assertEqual(base64.b64decode(source["data"]), data)
+
+    def test_the_four_accepted_types_are_sniffed_from_their_headers(self) -> None:
+        for name, data, media in (
+            ("a.png", b"\x89PNG\r\n\x1a\nrest", "image/png"),
+            ("a.jpg", b"\xff\xd8\xff\xe0rest", "image/jpeg"),
+            ("a.gif", b"GIF89a....", "image/gif"),
+            ("a.webp", b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"),
+        ):
+            with self.subTest(name):
+                (self.root / name).write_bytes(data)
+                result = self.ws.read_image(name)
+                self.assertEqual(result[1]["source"]["media_type"], media)
+
+    def test_a_text_file_is_refused(self) -> None:
+        (self.root / "notes.txt").write_text("plain text, not an image")
+        with self.assertRaises(ToolError) as cm:
+            self.ws.read_image("notes.txt")
+        self.assertIn("not a PNG, JPEG, GIF or WebP", str(cm.exception))
+
+    def test_an_oversized_image_is_refused(self) -> None:
+        self.write_png()
+        with mock.patch("core.workspace.MAX_IMAGE_BYTES", 8):
+            with self.assertRaises(ToolError) as cm:
+                self.ws.read_image("pic.png")
+        self.assertIn("image cap", str(cm.exception))
+
+    def test_missing_files_and_directories_are_refused(self) -> None:
+        with self.assertRaises(ToolError):
+            self.ws.read_image("nope.png")
+        (self.root / "adir").mkdir()
+        with self.assertRaises(ToolError) as cm:
+            self.ws.read_image("adir")
+        self.assertIn("not a file", str(cm.exception))
+
+    def test_outside_paths_are_still_denied(self) -> None:
+        with self.assertRaises(ToolError) as cm:
+            self.ws.read_image("../outside.png")
+        self.assertIn("outside the project directory", str(cm.exception))
 
 
 class AllowedDirsTest(WorkspaceTest):

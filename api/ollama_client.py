@@ -118,7 +118,18 @@ def tool_names_by_id(messages: list) -> dict:
 def result_text(content: str | list) -> str:
     if isinstance(content, str):
         return content
-    return "\n".join(block["text"] for block in content if block["type"] == "text")
+    parts = []
+    for block in content:
+        if block["type"] == "text":
+            parts.append(block["text"])
+        elif block["type"] == "image":
+            # Defense in depth: loom.py only wires image results (read_image,
+            # the capture's image mode) on endpoints whose client says
+            # supports_images, so an image block should never reach a request
+            # built here — but if one ever does, it is named in the result
+            # rather than silently dropped as if the tool had said nothing.
+            parts.append("[an image was attached to this result; this endpoint does not carry images]")
+    return "\n".join(parts)
 
 
 def to_ollama_messages(system: str, messages: list) -> list:
@@ -226,7 +237,18 @@ class OllamaClient:
     the Agent builds and returns the response in the harness's shape, and
     .think holds the thinking setting. The endpoint (base URL, key, extra
     headers) comes from load_ollama_config's file.
+
+    This endpoint does not carry image content blocks in the /api/chat shape
+    the harness sends here, so supports_images stays False and loom.py keeps
+    the session text-only: the capture's luminance map instead of the image,
+    no read_image tool. result_text names any image block that slips through
+    anyway rather than dropping it silently.
     """
+
+    # The counterpart of AnthropicClient.supports_images: this client converts
+    # history to Ollama's shape, which has no place for image blocks, so loom.py
+    # never offers the image channel on a session built from it.
+    supports_images = False
 
     def __init__(self, config: dict, think: str | None = None):
         # None leaves thinking to the model's default; "on" and "off" send true

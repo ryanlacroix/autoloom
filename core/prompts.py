@@ -139,6 +139,28 @@ SCREENSHOT_TOOL_BULLET = (
     f"conversation, so capture deliberately."
 )
 
+# The screenshot bullet on an endpoint that carries images: the result is the
+# capture itself (the map only as an over-cap fallback), so the bullet promises
+# the picture and not the grid.
+SCREENSHOT_TOOL_BULLET_IMAGES = (
+    f"- screenshot(window, wait_seconds): capture the screen — or the one visible window whose title "
+    f"contains `window` (Windows only) — and see the captured image itself in the result. Use it to "
+    f"watch the visual output of a program you launched with run_command: run it, give wait_seconds "
+    f"(omit for none, at most {MAX_WAIT_SECONDS}s) for a window that needs time to render, then "
+    f"look. A capture over the image cap arrives as a coarse luminance map "
+    f"({MAX_GRID_COLS}x{MAX_GRID_ROWS} cells max of the ramp '{LUMA_RAMP}') instead; the "
+    f"full-resolution PNG is saved for the user either way. Pixels bypass text redaction: whatever "
+    f"is on the display can join the conversation, so capture deliberately."
+)
+
+# Spliced only into an image-capable run's tool list: the one tool that exists
+# because the endpoint carries images.
+READ_IMAGE_TOOL_BULLET = (
+    "- read_image(path): read an image file (PNG, JPEG, GIF or WebP) inside the project and see it — "
+    "the result carries the image itself. Use it for a screenshot a command produced, a fixture, or "
+    "a rendered output; text files are not images, read_file reads those."
+)
+
 # The rules section, as whole bullets; the approval rule is spliced in after
 # these as the section's last bullet.
 _RULES_BULLETS = (
@@ -200,10 +222,19 @@ _COMMAND_METHOD_BULLET = (
 )
 
 # Spliced only into a --delegate prompt (system_prompt's delegate flag): the
-# supervisor's half of the handoff — one assignment per delegation, and the
-# report is a claim the project must corroborate. It joins the working-method
-# bullets, so a --delegate prompt differs from its non-delegate counterpart of
-# the same shape by that one bullet.
+# supervisor's half of the handoff — the mandate that every implementation goes
+# through the worker, and the mechanics — one assignment per delegation, and
+# the report is a claim the project must corroborate. They join the
+# working-method bullets, so a --delegate prompt differs from its non-delegate
+# counterpart of the same shape by those two bullets.
+_DELEGATE_MANDATE_BULLET = (
+    "- delegate_worker is your ONLY implementation channel: under --delegate you are a coordinator. "
+    "Never write, edit or create files yourself, and never include implementation code in your own "
+    "replies; EVERY implementation task — however small, however obvious, however much faster doing "
+    "it yourself would seem — goes to a worker via delegate_worker. Reading, searching and running "
+    "tests to plan and verify are yours; making changes is the worker's work."
+)
+
 _DELEGATE_METHOD_BULLET = (
     "- delegate_worker(instructions) hands ONE assignment to a worker — a fresh agent in a "
     "completely new context, with the same tools but no view of this conversation. Delegate one "
@@ -229,6 +260,7 @@ def system_prompt(
     screenshot: bool = False,
     agentic_long: bool = False,
     delegate: bool = False,
+    images: bool = False,
 ) -> str:
     """The system prompt one session sends, assembled from the pieces its flags
     select.
@@ -243,16 +275,21 @@ def system_prompt(
     differs from the interactive prompt of the same shape by those one or two
     lines. agentic_long adds only the DONE announce rule (DONE_ANNOUNCE_RULE)
     to the working-method bullets, so a --agentic-long prompt differs from its
-    agentic one by that one line. delegate adds only the delegation bullet
-    (_DELEGATE_METHOD_BULLET) to the working-method bullets, so a --delegate
-    prompt differs from its non-delegate counterpart of the same shape by that
-    one line. A run with no flag gets exactly loom's prompt (SYSTEM_PROMPT below).
+    agentic one by that one line. delegate adds the two delegation bullets
+    (_DELEGATE_MANDATE_BULLET and _DELEGATE_METHOD_BULLET) to the
+    working-method bullets, so a --delegate prompt differs from its
+    non-delegate counterpart of the same shape by those two lines. images adds the read_image bullet and swaps the screenshot bullet
+    for the one whose capture arrives as the real image, so an image-capable
+    run's prompt describes the shapes its results actually come back in. A run
+    with no flag gets exactly loom's prompt (SYSTEM_PROMPT below).
     """
     tool_bullets = list(_TOOL_BULLETS)
+    if images:
+        tool_bullets.append(READ_IMAGE_TOOL_BULLET)
     if commands:
         tool_bullets.append(COMMAND_TOOL_BULLET)
     if screenshot:
-        tool_bullets.append(SCREENSHOT_TOOL_BULLET)
+        tool_bullets.append(SCREENSHOT_TOOL_BULLET_IMAGES if images else SCREENSHOT_TOOL_BULLET)
     tool_part = "\n".join(tool_bullets)
     rules_part = "\n".join(
         _RULES_BULLETS
@@ -263,7 +300,7 @@ def system_prompt(
     method_part = "\n".join(
         _METHOD_BULLETS
         + ((_COMMAND_METHOD_BULLET,) if commands else ())
-        + ((_DELEGATE_METHOD_BULLET,) if delegate else ())
+        + ((_DELEGATE_MANDATE_BULLET, _DELEGATE_METHOD_BULLET) if delegate else ())
         + ((DONE_ANNOUNCE_RULE,) if agentic_long else ())
     )
     reply_part = _REPLY_RULE_COMMANDS if commands else _REPLY_RULE_NO_COMMANDS
@@ -301,15 +338,17 @@ WORKER_SYSTEM_NOTE = (
 )
 
 
-def worker_system_prompt(commands: bool = False, screenshot: bool = False) -> str:
+def worker_system_prompt(commands: bool = False, screenshot: bool = False, images: bool = False) -> str:
     """The system prompt the worker agent runs with: the worker's role note in
     front of the assembled run prompt. The worker runs agentic — delegation
     exists for unattended runs, so its writes, commands and cut-off resumes are
-    automatic, exactly like the supervisor's — while commands and screenshot
-    follow the run's own capabilities, so the worker's prompt describes the
-    tools it was actually given (never delegate_worker: core/delegate.py drops
-    it from the worker's list)."""
-    return WORKER_SYSTEM_NOTE + "\n\n" + system_prompt(agentic=True, commands=commands, screenshot=screenshot)
+    automatic, exactly like the supervisor's — while commands, screenshot and
+    images follow the run's own capabilities, so the worker's prompt describes
+    the tools it was actually given (never delegate_worker: core/delegate.py
+    drops it from the worker's list)."""
+    return WORKER_SYSTEM_NOTE + "\n\n" + system_prompt(
+        agentic=True, commands=commands, screenshot=screenshot, images=images
+    )
 
 
 def _extra_disabled_note(screenshot: bool) -> str:

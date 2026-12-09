@@ -7,7 +7,10 @@ on Windows, one window found by title) and returns the image to the model two wa
 
   - a downsampled luminance map, a grid of about 100x36 characters from the ramp
     " .:-=+*#%@" — text, so it flows down the harness's existing pipeline (redaction,
-    output caps, sanitization) and works with every model and both endpoints; and
+    output caps, sanitization) and works with every model and both endpoints. On an
+    endpoint that carries images (Anthropic), the runner's send_images mode sends
+    the capture itself as an image block instead, and only falls back to the map
+    when the PNG is over the per-image cap; and
   - the full-resolution PNG, saved in the harness's .loom-temp/shots/ directory, outside the
     workspace, numbered shot-0001.png upward, so the user can look at exactly what the model
     saw (the model itself cannot read the file: read_file refuses binary, and the directory is
@@ -21,9 +24,9 @@ command text replaced by the capture's scope), a bounded wait before the shot, b
 (the grid is capped in cells, the frame in pixels), and a capture that names its platform
 limits rather than guessing — window scoping is Windows-only in this version, the macOS
 backend needs the user to have granted Screen Recording permission, and the Linux backends
-depend on one of a few capture tools being installed (grim for wlroots Wayland, spectacle for
-KDE Plasma, import for X11, gnome-screenshot for GNOME — the one screen_backend() finds is
-named at startup and in every failure it produces). On a headless machine (the deployment
+depend on one of a few capture tools being installed (spectacle for KDE Plasma,
+import for X11, gnome-screenshot for GNOME, grim for wlroots Wayland — the one
+screen_backend() finds is named at startup and in every failure it produces). On a headless machine (the deployment
 target's VM), there is nothing to capture until a display server runs — Xvfb provides one.
 
 Nothing here starts a subprocess on Windows (the GDI capture is ctypes alone); the macOS and
@@ -43,7 +46,7 @@ import zlib
 from collections.abc import Callable
 from pathlib import Path
 
-from core.workspace import Approver, ToolError
+from core.workspace import MAX_IMAGE_BYTES, Approver, ToolError, image_block
 
 from ui import style
 
@@ -526,20 +529,23 @@ def _unix_backend() -> tuple[str, Capture] | None:
     or None with none installed.
 
     Discovery is one shutil.which check per candidate, in this fixed order.
-    Wayland: grim (wlroots and other wlroots-based compositors — on GNOME and
-    KDE it exists but cannot capture, so it stays first only for the compositors
-    it actually serves), then spectacle (KDE Plasma, Wayland and X11 alike, and
-    what Fedora KDE ships by default), then gnome-screenshot (GNOME). X11:
-    spectacle first for the same reason, then import (ImageMagick), then
-    gnome-screenshot. There is no fallback chain at capture time — the tool
-    picked at startup is the one that runs, and a failure of its own comes back
-    as the tool result, which names it and carries its stderr.
+    Wayland: spectacle first (KDE Plasma, Wayland and X11 alike, and what
+    Fedora KDE ships by default — capturing through xdg-desktop-portal, so it
+    works on KWin and GNOME where a portal exists), then grim (wlroots-based
+    compositors, which have no portal and no spectacle to fall back on — and
+    on non-wlroots desktops grim is installed-but-uncapturable, so a machine
+    with both must pick the one its desktop actually serves: spectacle), then
+    gnome-screenshot (GNOME). X11: spectacle first for the same reason, then
+    import (ImageMagick), then gnome-screenshot. There is no fallback chain at
+    capture time — the tool picked at startup is the one that runs, and a
+    failure of its own comes back as the tool result, which names it and
+    carries its stderr.
     """
     if os.environ.get("WAYLAND_DISPLAY"):
-        if shutil.which("grim"):
-            return "grim", _pipe_tool(["grim", "-t", "png", "-"], "grim", "Linux (Wayland)")
         if shutil.which("spectacle"):
             return "spectacle", _file_tool(SPECTACLE_ARGV, "spectacle", "Linux (Wayland)")
+        if shutil.which("grim"):
+            return "grim", _pipe_tool(["grim", "-t", "png", "-"], "grim", "Linux (Wayland)")
         if shutil.which("gnome-screenshot"):
             return "gnome-screenshot", _file_tool(["gnome-screenshot", "-f"], "gnome-screenshot", "Linux (GNOME)")
         return None
@@ -587,7 +593,13 @@ class ScreenRunner:
     everything else lives in the module's functions above.
     """
 
-    def __init__(self, shots_dir: Path, capture: Capture | None, sleep: Callable = time.sleep):
+    def __init__(
+        self,
+        shots_dir: Path,
+        capture: Capture | None,
+        sleep: Callable = time.sleep,
+        send_images: bool = False,
+    ):
         self.shots_dir = Path(shots_dir)
         # The backend, picked by loom.py through screen_backend(): present only
         # when the session both enabled capture and found one. None here is
@@ -595,14 +607,23 @@ class ScreenRunner:
         self.capture = capture
         # Injected so tests can pin the wait without sleeping for it.
         self.sleep = sleep
+        # Whether the result carries the capture itself as an image block
+        # instead of (only) the luminance map: loom.py sets it from the
+        # endpoint's supports_images, so an Anthropic run's model sees the real
+        # pixels and a text-only endpoint keeps the map it can read. A capture
+        # whose PNG is over MAX_IMAGE_BYTES falls back to the map with a note,
+        # whatever this says.
+        self.send_images = send_images
         self._next_number: int | None = None
 
     def run(self, window: str | None, wait_seconds: int, approver: Approver) -> str:
-        """Ask, wait, capture, save the PNG for the user, and return the map.
+        """Ask, wait, capture, save the PNG for the user, and return the result.
 
         The result names what was captured and where the full-res PNG landed,
-        then the luminance map. Like a failed test run, a refused or failed
-        capture is information for the model, not a crashed session.
+        then — on an image-capable endpoint (send_images) — the capture itself
+        as an image block, or otherwise the luminance map. Like a failed test
+        run, a refused or failed capture is information for the model, not a
+        crashed session.
         """
         if self.capture is None:
             raise ToolError("screen capture has no backend on this platform; this session should not offer it")
@@ -641,9 +662,33 @@ class ScreenRunner:
             f"  {style.success('✓')} shot {style.sanitize(path.name)} ({cols}x{rows} map) "
             f"saved for you at {style.sanitize(str(path))}"
         )
+        # Image mode: the capture itself rides along as an image block beside a
+        # text note. Over the endpoint's per-image cap the map takes over with
+        # a note saying why, so the capture never fails just for being big.
+        if self.send_images:
+            data = path.read_bytes()
+            if len(data) <= MAX_IMAGE_BYTES:
+                return [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"{scope} captured: {width}x{height} pixels. The captured image follows. "
+                            f"The full-resolution PNG is saved at {SHOTS_DISPLAY}/{path.name}, outside "
+                            "the workspace, for you."
+                        ),
+                    },
+                    image_block(data, "image/png"),
+                ]
+            over_note = (
+                f" (the PNG is {len(data):,} bytes, over the {MAX_IMAGE_BYTES:,}-byte image cap, so the "
+                "luminance map follows instead)"
+            )
+        else:
+            over_note = ""
         return (
             f"{scope} captured: {width}x{height} pixels. The full-resolution PNG is saved at "
-            f"{SHOTS_DISPLAY}/{path.name}, outside the workspace, for you (the model cannot read it).\n"
+            f"{SHOTS_DISPLAY}/{path.name}, outside the workspace, for you (the model cannot read it)."
+            + over_note + "\n"
             f"A {cols}x{rows} luminance map follows, dark to light over the ramp '{LUMA_RAMP}' "
             "(downsampled: read layout, colors and large text, not small text)."
             + "\n"

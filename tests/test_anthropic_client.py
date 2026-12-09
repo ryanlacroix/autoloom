@@ -178,6 +178,32 @@ class ToAnthropicMessagesTest(unittest.TestCase):
         ]
         self.assertEqual(to_anthropic_messages(history, strip_thinking=True), history)
 
+    def test_image_blocks_pass_through_even_with_thinking_off(self) -> None:
+        # The strip_thinking path keeps every non-thinking block, and image
+        # blocks (read_image's result, the capture's image mode) are the API's
+        # own shape — they must ride along byte for byte, in either mode.
+        image = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AAA="},
+        }
+        history = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hm", "signature": "sig"},
+                    {"type": "tool_use", "id": "7", "name": "screenshot", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "7", "content": [{"type": "text", "text": "captured"}, image]},
+                ],
+            },
+        ]
+        self.assertIs(to_anthropic_messages(history), history)
+        self.assertEqual(to_anthropic_messages(history, strip_thinking=True), history)
+
 
 class LoadEndpointConfigTest(unittest.TestCase):
     def setUp(self):

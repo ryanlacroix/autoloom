@@ -93,6 +93,7 @@ class WorkerRunner:
         transcript_dir: Path | None = None,
         commands_enabled: bool = False,
         screenshot_enabled: bool = False,
+        images_enabled: bool = False,
     ):
         # Called once per delegation to build the worker's client: a fresh
         # client per run keeps the streams and any per-connection state of the
@@ -109,6 +110,10 @@ class WorkerRunner:
         self.transcript_dir = Path(transcript_dir) if transcript_dir is not None else Path(".loom-temp") / WORKERS_DIR
         self.commands_enabled = commands_enabled
         self.screenshot_enabled = screenshot_enabled
+        # Whether the run's endpoint carries images: the worker's tool list
+        # already carries read_image (loom.py builds it), and this keeps the
+        # worker's prompt describing the same capabilities.
+        self.images_enabled = images_enabled
         self.count = 0  # completed-and-attempted delegations, for the numbering
 
     def run(self, instructions) -> str:
@@ -137,7 +142,9 @@ class WorkerRunner:
             show_thinking=self.show_thinking,
             redactor=self.redactor,
             system_prompt=worker_system_prompt(
-                commands=self.commands_enabled, screenshot=self.screenshot_enabled
+                commands=self.commands_enabled,
+                screenshot=self.screenshot_enabled,
+                images=self.images_enabled,
             ),
             tools=self.tools,
             agentic=True,

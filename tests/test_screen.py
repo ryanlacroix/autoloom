@@ -8,6 +8,7 @@ fit into its caps, and the runner's approval ask, validation, wait, shot
 numbering and its absence-of-backend gate.
 """
 
+import base64
 import io
 import os
 import struct
@@ -167,12 +168,16 @@ class ScreenRunnerTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def run_shot(self, **kwargs):
-        """A shot run over the helpers' fake backend, with stdout captured."""
-        runner = make_screen_runner(self.root, **kwargs)
+    def run_shot(self, window=None, wait=0, **runner_kwargs):
+        """A shot run over the helpers' fake backend, with stdout captured.
+
+        window= and wait= are run() arguments; everything else goes to the
+        runner's constructor (the helpers' frame=/fail=/sleep=/send_images=).
+        """
+        runner = make_screen_runner(self.root, **runner_kwargs)
         approver = recording_approver(True)
         with redirect_stdout(io.StringIO()) as out:
-            result = runner.run(kwargs.get("window"), kwargs.get("wait", 0), approver)
+            result = runner.run(window, wait, approver)
         return result, out.getvalue(), runner
 
     def test_a_declined_capture_starts_nothing(self) -> None:
@@ -285,6 +290,65 @@ class ScreenRunnerTest(unittest.TestCase):
         self.assertIn(".shots", out)  # the injected directory, the real one
 
 
+class ScreenRunnerImageModeTest(unittest.TestCase):
+    """The runner on an image-capable endpoint (send_images=True, loom.py's
+    Anthropic shape): the capture itself rides along as an image block beside a
+    text note, the block carries the saved PNG byte for byte, and a PNG over
+    the per-image cap falls back to the luminance map with a note — the shot
+    is saved for the user either way."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = self._tmp.name
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_shot(self, **runner_kwargs):
+        runner = make_screen_runner(self.root, send_images=True, **runner_kwargs)
+        with redirect_stdout(io.StringIO()):
+            result = runner.run(None, 0, recording_approver(True))
+        return result
+
+    def test_the_capture_arrives_as_an_image_block(self) -> None:
+        result = self.run_shot()
+        self.assertEqual([block["type"] for block in result], ["text", "image"])
+        self.assertIn("The captured image follows", result[0]["text"])
+        self.assertIn("the whole screen captured: 100x50 pixels", result[0]["text"])
+        source = result[1]["source"]
+        self.assertEqual(source["type"], "base64")
+        self.assertEqual(source["media_type"], "image/png")
+        # The block carries exactly the PNG saved for the user.
+        saved = (self.root / ".shots" / "shot-0001.png").read_bytes()
+        self.assertTrue(saved.startswith(_PNG_MAGIC))
+        self.assertEqual(base64.b64decode(source["data"]), saved)
+
+    def test_an_oversized_png_falls_back_to_the_map(self) -> None:
+        with mock.patch("core.screen.MAX_IMAGE_BYTES", 64):
+            result = self.run_shot()
+        self.assertIsInstance(result, str)
+        self.assertIn("image cap", result)
+        self.assertIn("luminance map", result)
+        # The fallback is about the wire only: the shot is still saved.
+        self.assertTrue((self.root / ".shots" / "shot-0001.png").exists())
+
+    def test_a_window_capture_also_carries_the_image(self) -> None:
+        runner = make_screen_runner(self.root, send_images=True)
+        with redirect_stdout(io.StringIO()):
+            result = runner.run("My App", 0, recording_approver(True))
+        self.assertEqual([block["type"] for block in result], ["text", "image"])
+        self.assertIn("window 'My App' captured", result[0]["text"])
+
+    def test_text_mode_never_carries_an_image(self) -> None:
+        # The same fake backend with send_images left off (Ollama's shape):
+        # the result is the map string, exactly as it always was.
+        runner = make_screen_runner(self.root)
+        with redirect_stdout(io.StringIO()):
+            result = runner.run(None, 0, recording_approver(True))
+        self.assertIsInstance(result, str)
+        self.assertIn("luminance map", result)
+
+
 class BackendDetectionTest(unittest.TestCase):
     """screen_backend()'s discovery: the candidate order per branch and the
     name it reports. shutil.which and the environment are patched, so no test
@@ -301,13 +365,19 @@ class BackendDetectionTest(unittest.TestCase):
         ):
             return screen_backend()
 
-    def test_wayland_order_grim_then_spectacle_then_gnome(self) -> None:
-        self.assertEqual(self.backend("linux", {"grim", "spectacle", "gnome-screenshot"}, wayland=True)[0], "grim")
-        # spectacle (KDE) before gnome-screenshot: the session's own tool wins.
+    def test_wayland_order_spectacle_then_grim_then_gnome(self) -> None:
+        # spectacle wins wherever it is installed: it captures through
+        # xdg-desktop-portal on KWin and GNOME, while grim is installed-but-
+        # uncapturable outside wlroots (a Fedora KDE box with both must not
+        # pick grim and fail every capture).
+        self.assertEqual(self.backend("linux", {"grim", "spectacle", "gnome-screenshot"}, wayland=True)[0], "spectacle")
+        self.assertEqual(self.backend("linux", {"grim", "spectacle"}, wayland=True)[0], "spectacle")
+        # Without spectacle, grim serves the wlroots compositors it actually
+        # works on, and gnome-screenshot is the last candidate.
+        self.assertEqual(self.backend("linux", {"grim", "gnome-screenshot"}, wayland=True)[0], "grim")
         self.assertEqual(self.backend("linux", {"spectacle", "gnome-screenshot"}, wayland=True)[0], "spectacle")
         self.assertEqual(self.backend("linux", {"gnome-screenshot"}, wayland=True)[0], "gnome-screenshot")
-        # grim alone on a non-wlroots compositor is still picked — its failure
-        # comes back naming it, which is the diagnosable shape by design.
+        # grim alone is still picked — wlroots machines without spectacle.
         self.assertEqual(self.backend("linux", {"grim"}, wayland=True)[0], "grim")
 
     def test_x11_order_spectacle_then_import_then_gnome(self) -> None:

@@ -26,6 +26,7 @@ even show such directories, and search never follows a
 symlink, so nothing outside the workspace can be reached through the walk.
 """
 
+import base64
 import codecs
 import os
 import re
@@ -56,6 +57,46 @@ MAX_SEARCH_BYTES = 100_000_000  # bytes scanned before search stops with a note
 MAX_FILE_BYTES = 100_000_000    # any one file larger than this is never read into memory
                                 # whole: search skips it with a note and read_file refuses
                                 # it, so one huge file in the workspace cannot exhaust memory
+# The per-image cap on both image paths (read_image, and the screen capture's
+# image mode in core/screen.py): the endpoint's own per-image size limit —
+# about 3.75 MB — in raw bytes; base64 inflates it by roughly a third on the
+# wire. An image over the cap is refused (read_image) or falls back to the
+# capture's text form (screen.py), never sent to be rejected server-side.
+MAX_IMAGE_BYTES = 3_750_000
+
+# The media types the image paths accept, sniffed from the file's magic bytes:
+# exactly the four the endpoint's image blocks carry. Anything else — a text
+# file, a PDF, a renamed executable — is refused rather than labelled and sent.
+def sniff_image_type(data: bytes) -> str | None:
+    """The media type of an image's bytes by magic number, or None.
+
+    Only the header is looked at: the sniff classifies, it does not validate,
+    and a file whose body does not match its header fails at the endpoint (or,
+    for the harness's own PNG encoder, never happens).
+    """
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def image_block(data: bytes, media_type: str) -> dict:
+    """The endpoint's image content block: base64 of the image's bytes.
+
+    The one place image bytes enter the harness's message shapes, shared by
+    read_image and the capture's image mode. Redaction never touches it
+    (core/redact.py passes image blocks through), and history trimming
+    degrades a whole old tool result — image included — to its placeholder.
+    """
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": media_type, "data": base64.b64encode(data).decode("ascii")},
+    }
 
 # Writes to files that look executable by convention get an extra warning line in
 # the confirmation prompt: the file may run when the user next builds or tests.
@@ -504,6 +545,38 @@ class Workspace:
             blocks.append({"type": "text", "text": page or "(no text on these lines)"})
             return blocks
         return page or "(empty file)"
+
+    def read_image(self, path: str) -> list:
+        """Read an image file from the sandbox and return it as image blocks.
+
+        The image counterpart of read_file, offered only when the session's
+        endpoint carries images (loom.py gates the tool on the client's
+        supports_images): the result is a text note plus one image block, so
+        the model sees the actual picture — a screenshot a command produced, a
+        fixture, a rendered output — instead of nothing (read_file refuses
+        every image as binary). The sandbox rules are read_file's own: the
+        path resolves through the same containment, blocked-file and protected-
+        directory checks, symlinks are followed before the check like every
+        other path, and a file over MAX_IMAGE_BYTES or without an accepted
+        image header is refused with the reason.
+        """
+        target = self.resolve(path)
+        if not target.is_file():
+            raise ToolError(f"not a file: {path}")
+        size = target.stat().st_size
+        if size > MAX_IMAGE_BYTES:
+            raise ToolError(
+                f"{path} is {size:,} bytes, over the {MAX_IMAGE_BYTES:,}-byte cap on images; "
+                "shrink or downsample it first"
+            )
+        data = target.read_bytes()
+        media_type = sniff_image_type(data)
+        if media_type is None:
+            raise ToolError(f"{path} is not a PNG, JPEG, GIF or WebP image (read_file cannot read it either)")
+        return [
+            {"type": "text", "text": f"Image '{self.display(target)}' ({media_type}, {size:,} bytes)."},
+            image_block(data, media_type),
+        ]
 
     def _walkable(self, entry: Path) -> bool:
         """Whether search may read one entry from its directory walk.

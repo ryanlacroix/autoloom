@@ -294,7 +294,18 @@ class AnthropicClient:
     builds and returns the response in the harness's shape, and .think holds the
     thinking setting ("off", or a level mapped to a token budget). The endpoint
     (base URL, key, extra headers) comes from load_endpoint_config's file.
+
+    Image blocks in the history (the screen capture's image mode, read_image's
+    result) are already in the API's own shape and pass through untouched —
+    to_anthropic_messages keeps every non-thinking block — which is what
+    supports_images below tells loom.py, and loom.py tells the screenshot
+    runner and the tool list.
     """
+
+    # This endpoint carries Anthropic image content blocks: loom.py reads this
+    # to offer read_image, to send captures as real images, and to describe
+    # both in the system prompt. The Ollama client leaves it False.
+    supports_images = True
 
     def __init__(self, config: dict, think: str | None = None):
         self.think = think

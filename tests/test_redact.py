@@ -97,6 +97,26 @@ class RedactorTest(unittest.TestCase):
         # non-string leaves cannot carry text and pass through untouched
         self.assertEqual(red.redact_content(b"tok"), b"tok")
 
+    def test_image_blocks_pass_through_untouched(self) -> None:
+        # The base64 source data is encoded bytes, not text: a configured
+        # string appearing inside the encoding must not be replaced (that
+        # would corrupt the image), and the block is not scanned at all.
+        red = Redactor(["tok", "cGF1bGQ="])  # the marker itself, encoded, is a "secret"
+        block = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "cGF1bGQ=cGF1bGQ="},
+        }
+        self.assertIs(red.redact_content(block), block)
+        # The exception is the image block only: the text blocks that ride
+        # beside it in a read_image/screenshot result are still filtered.
+        result = [
+            {"type": "text", "text": "a tok here"},
+            block,
+        ]
+        walked = red.redact_content(result)
+        self.assertEqual(walked[0], {"type": "text", "text": "a <redacted> here"})
+        self.assertIs(walked[1], block)
+
 
 if __name__ == "__main__":
     unittest.main()

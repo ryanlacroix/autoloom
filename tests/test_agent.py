@@ -28,7 +28,8 @@ from core.prompts import (
     TOOL_RESULT_TRIMMED_NOTE,
 )
 from core.redact import Redactor
-from core.tools import TOOLS, all_tools
+from core.tools import TOOLS, all_tools, run_tool
+from core.workspace import ToolError
 
 from tests.util import WorkspaceTest, make_command_workspace, make_screen_workspace
 
@@ -49,6 +50,40 @@ class FakeClient:
         if isinstance(response, Exception):
             raise response
         return response
+
+
+class AllToolsTest(unittest.TestCase):
+    """The read_image tool and the screenshot definition follow the session's
+    image capability (the client's supports_images, loom.py's images flag):
+    offered only when the endpoint carries images, with the screenshot
+    description swapped for the one that promises the captured image itself."""
+
+    def names(self, **kwargs):
+        return [tool["name"] for tool in all_tools(**kwargs)]
+
+    def screenshot_description(self, **kwargs):
+        return next(t for t in all_tools(**kwargs) if t["name"] == "screenshot")["description"]
+
+    def test_read_image_is_offered_only_when_images_are_supported(self) -> None:
+        self.assertNotIn("read_image", self.names(commands=False))
+        self.assertNotIn("read_image", self.names(commands=True, screenshot=True))
+        self.assertIn("read_image", self.names(commands=True, screenshot=True, images=True))
+
+    def test_the_screenshot_description_follows_the_capability(self) -> None:
+        text = self.screenshot_description(commands=True, screenshot=True)
+        image = self.screenshot_description(commands=True, screenshot=True, images=True)
+        self.assertIn("see it as a coarse luminance map", text)
+        self.assertIn("see the captured image itself", image)
+        self.assertIn("image cap", image)
+        # The swap copies the definition: the shared constant keeps its text,
+        # so a later all_tools(screenshot=True) still carries the map wording.
+        self.assertIn("see it as a coarse luminance map", self.screenshot_description(commands=True, screenshot=True))
+
+    def test_an_unknown_tool_is_still_refused(self) -> None:
+        # read_image is dispatched, but nothing else new slips in: an
+        # unrecognised name is a failed result, before the workspace is touched.
+        with self.assertRaises(ToolError):
+            run_tool(None, "read_picture", {})
 
 
 class CutOffReasonTest(unittest.TestCase):

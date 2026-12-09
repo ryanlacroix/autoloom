@@ -44,12 +44,15 @@ from core.prompts import (
     DONE_ANNOUNCE_RULE,
     DRIVE_DONE_WORD,
     PLAN_COMPLETE_WORD,
+    READ_IMAGE_TOOL_BULLET,
     SCREENSHOT_TOOL_BULLET,
+    SCREENSHOT_TOOL_BULLET_IMAGES,
     SYSTEM_PROMPT,
     USER_APPROVAL_RULE,
     USER_COMMAND_APPROVAL_RULE,
     WORKER_SYSTEM_NOTE,
     _AGENTIC_GIT_RULE,
+    _DELEGATE_MANDATE_BULLET,
     _DELEGATE_METHOD_BULLET,
     _PROGRESS_MEMORY_RULE,
     continue_plan_note,
@@ -148,6 +151,24 @@ class AgenticPromptTest(unittest.TestCase):
         ):
             with self.subTest(prompt=shape[:60]):
                 self.assertIn(SCREENSHOT_TOOL_BULLET, shape)
+
+    def test_images_add_their_bullet_and_swap_the_screenshot_one(self) -> None:
+        # The image-capable run (an Anthropic endpoint): read_image joins the
+        # tool list, and a screenshot bullet swaps for the one whose capture
+        # arrives as the real image. A text-only run keeps the map bullet and
+        # never names read_image.
+        self.assertNotIn("read_image", SYSTEM_PROMPT)
+        self.assertNotIn(READ_IMAGE_TOOL_BULLET, system_prompt(screenshot=True))
+        images = system_prompt(screenshot=True, images=True)
+        self.assertIn(READ_IMAGE_TOOL_BULLET, images)
+        self.assertIn(SCREENSHOT_TOOL_BULLET_IMAGES, images)
+        self.assertNotIn(SCREENSHOT_TOOL_BULLET, images)
+        # The bullet joins on its own flag too, like the others: a run without
+        # screenshot still names read_image when its endpoint carries images.
+        self.assertIn(READ_IMAGE_TOOL_BULLET, system_prompt(images=True))
+        # worker_system_prompt follows the run's capability the same way.
+        self.assertIn(READ_IMAGE_TOOL_BULLET, worker_system_prompt(images=True))
+        self.assertNotIn(READ_IMAGE_TOOL_BULLET, worker_system_prompt())
 
     def test_the_git_rule_joins_only_the_agentic_commands_prompt(self) -> None:
         # Agentic mode is where the model learns its git contract: own
@@ -414,27 +435,42 @@ class AgenticLongPromptTest(unittest.TestCase):
 
 
 class DelegatePromptTest(unittest.TestCase):
-    """--delegate's prompt is its counterpart plus the one delegation bullet,
-    and the worker's prompt is the run's assembled (agentic) prompt with the
-    worker-role note in front — the same preservation guarantee the other flag
-    pairs carry."""
+    """--delegate's prompt is its counterpart plus the two delegation bullets
+    (the mandate and the mechanics), and the worker's prompt is the run's
+    assembled (agentic) prompt with the worker-role note in front — the same
+    preservation guarantee the other flag pairs carry."""
 
-    def test_the_delegation_bullet_joins_only_when_delegate_is_set(self) -> None:
-        self.assertIn(_DELEGATE_METHOD_BULLET, system_prompt(delegate=True))
-        self.assertNotIn(_DELEGATE_METHOD_BULLET, system_prompt())
-        self.assertNotIn(_DELEGATE_METHOD_BULLET, SYSTEM_PROMPT)
+    def test_the_delegation_bullets_join_only_when_delegate_is_set(self) -> None:
+        for bullet in (_DELEGATE_MANDATE_BULLET, _DELEGATE_METHOD_BULLET):
+            self.assertIn(bullet, system_prompt(delegate=True))
+            self.assertNotIn(bullet, system_prompt())
+            self.assertNotIn(bullet, SYSTEM_PROMPT)
 
-    def test_the_delegate_variant_differs_by_exactly_the_bullet_line(self) -> None:
+    def test_the_delegate_variant_differs_by_exactly_the_bullet_lines(self) -> None:
         base = system_prompt(agentic=True, commands=True)
         delegated = system_prompt(agentic=True, commands=True, delegate=True)
-        stripped = "\n".join(line for line in delegated.split("\n") if line != _DELEGATE_METHOD_BULLET)
+        stripped = "\n".join(
+            line
+            for line in delegated.split("\n")
+            if line not in (_DELEGATE_MANDATE_BULLET, _DELEGATE_METHOD_BULLET)
+        )
         self.assertEqual(stripped, base)
 
-    def test_the_delegation_bullet_is_a_single_line_naming_the_tool(self) -> None:
-        # One bullet of the working-method section, like every other spliced
-        # rule: no line break, and it opens on the tool it describes.
+    def test_the_delegation_bullets_are_single_lines_naming_the_tool(self) -> None:
+        # Bullets of the working-method section, like every other spliced rule:
+        # no line break, and they open on the tool they describe.
         self.assertTrue(_DELEGATE_METHOD_BULLET.startswith("- delegate_worker("))
         self.assertNotIn("\n", _DELEGATE_METHOD_BULLET)
+        self.assertTrue(_DELEGATE_MANDATE_BULLET.startswith("- delegate_worker is your ONLY"))
+        self.assertNotIn("\n", _DELEGATE_MANDATE_BULLET)
+
+    def test_the_mandate_bullet_forbids_self_implementation(self) -> None:
+        # The model must not be able to rationalise doing the work itself: the
+        # mandate names the forbidden acts and pre-empts the time-saver excuse.
+        mandate = system_prompt(delegate=True)
+        self.assertIn("Never write, edit or create files yourself", mandate)
+        self.assertIn("however much faster doing it yourself would seem", mandate)
+        self.assertIn("EVERY implementation task", mandate)
 
     def test_the_worker_prompt_is_the_run_prompt_with_the_role_note(self) -> None:
         prompt = worker_system_prompt(commands=True)

@@ -42,6 +42,11 @@ Windows) and shows the model a downsampled character map of it, so the model
 can watch the visual output of a program that has a window; the
 full-resolution PNG is saved to the harness's own `.loom-temp/shots/`, outside
 the workspace, for the user, since the model cannot read binary files.
+On the Anthropic endpoint (`--api-config`), which carries image content
+blocks, the capture instead arrives as the real image — the map only when the
+PNG is over the per-image cap — and a seventh tool (`read_image`) joins the
+list for looking at PNG/JPEG/GIF/WebP files inside the workspace. Ollama runs
+keep the text-only shape: the character map, and no `read_image`.
 Everything else stays shut: no tool reaches outside the workspace (or outside
 `/tmp` on Linux, which is the one named exception), and no other
 execution channel exists (subprocesses start only in `core/commands.py`, the
@@ -190,9 +195,10 @@ to the supervisor as the tool result: the supervisor's context accumulates
 reports, not the work. The streamed labels say which voice is talking — the
 supervisor's replies (and its compaction) stream under `model [supervisor]>`,
 a worker's under `model [worker]>` — while every run without `--delegate`
-keeps the bare model name. Its system prompt carries one added bullet — the
-supervisor verifies each report against the project (reads, tests) before
-assigning the next item. Everything else is the harness's usual shape: the
+keeps the bare model name. Its system prompt carries two added bullets — the
+supervisor delegates every implementation task to a worker and never edits
+files itself, and it verifies each report against the project (reads, tests)
+before assigning the next item. Everything else is the harness's usual shape: the
 worker's instructions and its report pass the redaction filter, an API failure
 becomes a failed tool result like any other, read-only messages (`/talk`,
 `/plan`) refuse the delegation at dispatch, and an agent wired without a
@@ -217,10 +223,11 @@ stops the handoff.
                        from the run's flags; system prompt, mode notes, and the
                        worker's role prompt)
       session.py       the loop's state: plan mode, pending paste, plan saving
-      tools.py         the tool schemas (all_tools(commands, screenshot)), the dispatch allowlist
+      tools.py         the tool schemas (all_tools(commands, screenshot, images)), the dispatch allowlist
       commands.py      the shell-command runner: the one subprocess-using module
-      screen.py        the screen-capture runner: the luminance map, the PNG codec, the
-                       per-platform backends (the only other subprocess users, non-Windows only)
+      screen.py        the screen-capture runner: the luminance map (or the real image on an
+                       image-capable endpoint), the PNG codec, the per-platform backends (the
+                       only other subprocess users, non-Windows only)
       workspace.py     the sandbox and the file tools; takes an injected approver
                        and, when enabled, the command runner and the screen runner
       redact.py        the redaction filter and its config loader
@@ -320,12 +327,14 @@ loom.py is the only module that ties them together.
   Linux it is a fixed-argv system tool, and window scoping is refused
   on those platforms for now rather than half-implemented. The tool is picked
   once at startup and named there (`Screen capture backend: …`) and in every
-  failure it produces: macOS uses `screencapture`; Linux looks for `grim`
-  (wlroots-based Wayland compositors only — on GNOME and KDE it exists but
-  cannot capture), `spectacle` (KDE Plasma, Wayland and X11 alike, and what
-  Fedora KDE ships by default — on a Fedora box with no capture at all,
-  `sudo dnf install spectacle` is usually the whole fix), ImageMagick's
-  `import` (X11) and `gnome-screenshot` (GNOME).
+  failure it produces: macOS uses `screencapture`; Linux looks for
+  `spectacle` first on Wayland and X11 alike (KDE Plasma, and what Fedora KDE
+  ships by default — on a Fedora box with no capture at all,
+  `sudo dnf install spectacle` is usually the whole fix), then `grim` (for
+  wlroots-based Wayland compositors, which have no portal or spectacle; on
+  GNOME and KDE it exists but cannot capture, so a machine with both tools
+  picks spectacle), then ImageMagick's `import` (X11) and `gnome-screenshot`
+  (GNOME).
 - Console output is sanitized (`style.sanitize`): control characters a
   terminal would act on are stripped from every model- or file-controlled
   string, and escape sequences are shown as their visible symbol (␛). Text

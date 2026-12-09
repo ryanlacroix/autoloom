@@ -2,7 +2,7 @@
 
 from core.commands import DEFAULT_TIMEOUT_SECONDS, MAX_COMMAND_CHARS, MAX_TIMEOUT_SECONDS
 from core.screen import MAX_GRID_COLS, MAX_GRID_ROWS, MAX_WAIT_SECONDS
-from core.workspace import ToolError, Workspace
+from core.workspace import MAX_IMAGE_BYTES, ToolError, Workspace
 
 TOOLS = [
     {
@@ -187,20 +187,39 @@ COMMAND_TOOL = {
 }
 
 
+_SCREENSHOT_DESC_MAP = (
+    "Capture the screen (or, on Windows, the one visible window whose title contains "
+    "'window', case-insensitively) and see it as a coarse luminance map - use it to watch the "
+    "visual output of a program you launched with run_command: run it, then look. The map is "
+    f"downsampled to at most {MAX_GRID_COLS}x{MAX_GRID_ROWS} cells of the ramp ' .:-=+*#%@' (dark "
+    "to light), so read layout, colors and large text, not small text; the full-resolution PNG is "
+    "saved outside the workspace for the user (you cannot read it). wait_seconds (omit for none, "
+    f"at most {MAX_WAIT_SECONDS}s) pauses before the capture, so a freshly launched window has time "
+    "to render. Each call asks the user (auto-approved in agentic mode), and pixels bypass the "
+    "harness's text redaction: whatever is on the display - any window, not just this project's - "
+    "can end up in the conversation, so capture deliberately."
+)
+
+# The same tool on an endpoint that carries images: the capture arrives as the
+# picture itself (subject to the per-image cap, with the map as the fallback),
+# so the description promises the image and not the grid.
+_SCREENSHOT_DESC_IMAGE = (
+    "Capture the screen (or, on Windows, the one visible window whose title contains "
+    "'window', case-insensitively) and see the captured image itself in the result - use it to "
+    "watch the visual output of a program you launched with run_command: run it, then look. "
+    f"The result carries the full-resolution capture as an image, unless it is over the "
+    f"{MAX_IMAGE_BYTES:,}-byte image cap, in which case a coarse luminance map "
+    f"(at most {MAX_GRID_COLS}x{MAX_GRID_ROWS} cells of the ramp ' .:-=+*#%@') follows instead. "
+    f"The PNG is also saved outside the workspace for the user. wait_seconds (omit for none, "
+    f"at most {MAX_WAIT_SECONDS}s) pauses before the capture, so a freshly launched window has "
+    "time to render. Each call asks the user (auto-approved in agentic mode), and pixels bypass "
+    "the harness's text redaction: whatever is on the display - any window, not just this "
+    "project's - can end up in the conversation, so capture deliberately."
+)
+
 SCREENSHOT_TOOL = {
     "name": "screenshot",
-    "description": (
-        "Capture the screen (or, on Windows, the one visible window whose title contains "
-        "'window', case-insensitively) and see it as a coarse luminance map - use it to watch the "
-        "visual output of a program you launched with run_command: run it, then look. The map is "
-        f"downsampled to at most {MAX_GRID_COLS}x{MAX_GRID_ROWS} cells of the ramp ' .:-=+*#%@' (dark "
-        "to light), so read layout, colors and large text, not small text; the full-resolution PNG is "
-        "saved outside the workspace for the user (you cannot read it). wait_seconds (omit for none, "
-        f"at most {MAX_WAIT_SECONDS}s) pauses before the capture, so a freshly launched window has time "
-        "to render. Each call asks the user (auto-approved in agentic mode), and pixels bypass the "
-        "harness's text redaction: whatever is on the display - any window, not just this project's - "
-        "can end up in the conversation, so capture deliberately."
-    ),
+    "description": _SCREENSHOT_DESC_MAP,
     "strict": True,
     "input_schema": {
         "type": "object",
@@ -223,15 +242,39 @@ SCREENSHOT_TOOL = {
 }
 
 
+READ_IMAGE_TOOL = {
+    "name": "read_image",
+    "description": (
+        "Read an image file inside the project (PNG, JPEG, GIF or WebP) and see it: the result "
+        "carries the image itself, so you can look at a screenshot a command produced, a fixture, "
+        f"or a rendered output. Files over {MAX_IMAGE_BYTES:,} bytes are refused; text files are "
+        "not images — read_file reads those. This tool exists only on endpoints that carry "
+        "images."
+    ),
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "File path relative to the project root."}
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+}
+
+
 WORKER_TOOL = {
     "name": "delegate_worker",
     "description": (
         "Hand ONE assignment to a worker: a fresh agent, in a completely new context with none of "
         "this conversation, implementing exactly the instructions given — the same project and the "
-        "same tools, but it cannot delegate further. The result is the worker's final report; its "
-        "full transcript is saved outside the workspace for the user. One assignment per call: "
-        "verify the report against the project (read what it changed, run the tests) before "
-        "handing over the next item. The worker's file changes persist even if its run fails."
+        "same tools, but it cannot delegate further. This is the only implementation channel: "
+        "do not write or edit files yourself — every implementation task goes through this tool, "
+        "however small or fast doing it directly would seem. The result is the worker's final "
+        "report; its full transcript is saved outside the workspace for the user. One assignment "
+        "per call: verify the report against the project (read what it changed, run the tests) "
+        "before handing over the next item. The worker's file changes persist even if its run "
+        "fails."
     ),
     "strict": True,
     "input_schema": {
@@ -250,24 +293,29 @@ WORKER_TOOL = {
 }
 
 
-def all_tools(commands: bool, screenshot: bool = False, delegate: bool = False) -> list:
+def all_tools(commands: bool, screenshot: bool = False, delegate: bool = False, images: bool = False) -> list:
     """The tool definitions for one session: the six base tools, plus run_command
     only when command execution is enabled (loom.py: --allow-commands, or --agentic,
     which implies it), plus screenshot only when screen capture is enabled
     (--allow-screenshot, or --agentic, which implies it) AND the platform has a
     capture backend, plus delegate_worker only when delegation is enabled
-    (--delegate, which implies --agentic). A disabled tool is left out of the
-    request entirely, so the model is never offered a channel it cannot use; the
-    dispatch allowlist below still refuses any call whose name it does not know.
-    delegate_worker is the one tool whose dispatch is not here: it needs the
-    WorkerRunner agent.py holds, not the Workspace, so it is routed in
-    execute_tools — and an Agent wired without a runner refuses it, absence
-    being the gate exactly as for the runners below."""
+    (--delegate, which implies --agentic), plus read_image only when the
+    session's endpoint carries images (the client's supports_images — Anthropic
+    yes, Ollama no), where it also swaps the screenshot definition's description
+    for the one that promises the captured image itself. A disabled tool is left
+    out of the request entirely, so the model is never offered a channel it
+    cannot use; the dispatch allowlist below still refuses any call whose name
+    it does not know. delegate_worker is the one tool whose dispatch is not
+    here: it needs the WorkerRunner agent.py holds, not the Workspace, so it is
+    routed in execute_tools — and an Agent wired without a runner refuses it,
+    absence being the gate exactly as for the runners below."""
     base = list(TOOLS)
+    if images:
+        base.append(READ_IMAGE_TOOL)
     if commands:
         base.append(COMMAND_TOOL)
     if screenshot:
-        base.append(SCREENSHOT_TOOL)
+        base.append({**SCREENSHOT_TOOL, "description": _SCREENSHOT_DESC_IMAGE} if images else SCREENSHOT_TOOL)
     if delegate:
         base.append(WORKER_TOOL)
     return base
@@ -302,4 +350,10 @@ def run_tool(workspace: Workspace, name: str, tool_input: dict) -> str | list:
         return workspace.run_command(tool_input.get("command"), tool_input.get("timeout_seconds", 0))
     if name == "screenshot":
         return workspace.screenshot(tool_input.get("window"), tool_input.get("wait_seconds", 0))
+    if name == "read_image":
+        # Offered only when the endpoint carries images (all_tools' gate), but
+        # dispatched regardless: a hallucinated call on a text-only session
+        # still gets a proper failed result rather than an "unknown tool"
+        # surprise, and the client's conversion names any image it cannot carry.
+        return workspace.read_image(tool_input.get("path"))
     raise ToolError(f"unknown tool: {name}")

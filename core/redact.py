@@ -132,6 +132,14 @@ class Redactor:
         None, ...) cannot carry text; bytes could, but they cannot be
         serialized into a message either, so both pass through unchanged
         rather than being decoded and possibly damaged.
+
+        One exception to the walk: an Anthropic image block ({"type": "image",
+        "source": {...}}) passes through untouched. Its base64 source data is
+        encoded bytes, not text — a configured string happening to appear
+        inside the encoding must not be replaced (that would corrupt the
+        image), and scanning megabytes of base64 for literals buys nothing.
+        The text blocks that ride beside image blocks in a result are still
+        filtered: the exception is the image block itself, only that.
         """
         if isinstance(result, str):
             return self.redact(result)
@@ -140,5 +148,7 @@ class Redactor:
         if isinstance(result, tuple):
             return tuple(self.redact_content(item) for item in result)
         if isinstance(result, dict):
+            if result.get("type") == "image":
+                return result
             return {key: self.redact_content(value) for key, value in result.items()}
         return result

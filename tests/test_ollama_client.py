@@ -80,6 +80,20 @@ class ToOllamaMessagesTest(unittest.TestCase):
             result_text([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]), "a\nb"
         )
 
+    def test_an_image_block_is_named_not_dropped(self) -> None:
+        # Defense in depth: loom.py only wires image results on endpoints
+        # whose client carries images, so one should never reach here — but
+        # if it does, the result says so instead of pretending the tool was
+        # silent. The text blocks beside it still join.
+        text = result_text(
+            [
+                {"type": "text", "text": "note"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA="}},
+            ]
+        )
+        self.assertIn("note", text)
+        self.assertIn("does not carry images", text)
+
 
 class FromOllamaResponseTest(unittest.TestCase):
     def test_text_reply_with_usage(self) -> None:

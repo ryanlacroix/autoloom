@@ -1072,6 +1072,12 @@ def main() -> None:
     if args.main_branch:
         main_branches = tuple(dict.fromkeys(n.strip() for n in args.main_branch.split(",") if n.strip()))
 
+    # Images on the wire: the Anthropic endpoint carries image content blocks,
+    # so a screen capture arrives as the real image and read_image exists; the
+    # Ollama endpoint stays text-only (luminance map, no read_image). This is
+    # the same branch make_client() below takes to pick the client class, so
+    # the capability cannot drift from the client the run actually talks to.
+    images_enabled = args.api_config is not None
     # /tmp is the one directory outside the workspace the file tools may reach:
     # on Linux it is the model's scratch space (shell commands run under
     # --allow-commands already land there), so read_file/write_file and friends
@@ -1128,8 +1134,10 @@ def main() -> None:
         # The screen-capture runner (core/screen.py): the same gate, present
         # only when capture is enabled and a backend exists. The runner holds
         # the shots directory and the numbering; the capture lives in it, the
-        # approval still lives here.
-        screen=ScreenRunner(TEMP_DIR / SHOTS_DIR, capture_backend[1]) if screenshot_enabled else None,
+        # approval still lives here. send_images carries the run's image
+        # capability in: an Anthropic run's captures arrive as real images.
+        screen=ScreenRunner(TEMP_DIR / SHOTS_DIR, capture_backend[1], send_images=images_enabled)
+        if screenshot_enabled else None,
         # /tmp on Linux: the one outside-root directory the file tools reach,
         # decided just above so the splash below reports the same boundary.
         allowed_dirs=allowed_dirs,
@@ -1155,13 +1163,14 @@ def main() -> None:
         WorkerRunner(
             client_factory=make_client,
             workspace=workspace,
-            tools=all_tools(commands_enabled, screenshot=screenshot_enabled, delegate=True),
+            tools=all_tools(commands_enabled, screenshot=screenshot_enabled, delegate=True, images=images_enabled),
             model=args.model,
             redactor=redactor,
             show_thinking=not args.hide_thinking,
             transcript_dir=TEMP_DIR / WORKERS_DIR,
             commands_enabled=commands_enabled,
             screenshot_enabled=screenshot_enabled,
+            images_enabled=images_enabled,
         )
         if args.delegate
         else None
@@ -1182,10 +1191,17 @@ def main() -> None:
             screenshot=screenshot_enabled,
             agentic_long=args.agentic_long,
             delegate=args.delegate,
+            images=images_enabled,
         ),
-        # The tool definitions follow the same switches: run_command, screenshot
-        # and delegate_worker are offered only when the session can use them.
-        tools=all_tools(commands_enabled, screenshot=screenshot_enabled, delegate=args.delegate),
+        # The tool definitions follow the same switches: run_command, screenshot,
+        # delegate_worker and read_image are offered only when the session can
+        # use them (read_image only on an endpoint that carries images).
+        tools=all_tools(
+            commands_enabled,
+            screenshot=screenshot_enabled,
+            delegate=args.delegate,
+            images=images_enabled,
+        ),
         # ...and --agentic turns on run_turn's automatic /continue for
         # cut-off replies.
         agentic=args.agentic,
@@ -1204,6 +1220,8 @@ def main() -> None:
     if allowed_dirs:
         joined = ", ".join(str(d) for d in allowed_dirs)
         print(f"{style.bold('Also open:')}  {joined} {style.dim('(readable and writable)')}")
+    if images_enabled:
+        print(f"{style.bold('Images:')}    on {style.dim('(captures and read_image carry real images)')}")
     print(f"{style.bold('Model:')}     {style.model_label(args.model)}")
     if args.think:
         print(f"{style.bold('Thinking:')}  {args.think} {style.dim('(toggle with /thinking-on, /thinking-off)')}")
